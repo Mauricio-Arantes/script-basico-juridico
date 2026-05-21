@@ -32,6 +32,24 @@ Tema customizado:
 uv run python demo.py --termo "dano moral"
 ```
 
+Escolher onde abrir a grade de 6 navegadores:
+
+```powershell
+uv run python demo.py --monitor secundario
+uv run python demo.py --monitor principal
+uv run python demo.py --monitor 2
+```
+
+Ao final, no macOS, a planilha e aberta automaticamente no Numbers quando ele estiver instalado. Para sobrescrever manualmente o aplicativo externo:
+
+```powershell
+uv run python demo.py --planilha-app "Microsoft Excel"
+uv run python demo.py --planilha-app Numbers
+uv run python demo.py --planilha-app LibreOffice
+```
+
+No macOS, o modo `auto` tenta localizar Numbers, Excel, LibreOffice ou OpenOffice. Se nenhum deles for encontrado, a planilha nao e aberta pelo app padrao para evitar preview interno.
+
 Os arquivos gerados ficam em `resultados/`.
 
 ## Observacao

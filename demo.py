@@ -18,10 +18,15 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import re
+import shutil
+import socket
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -30,6 +35,9 @@ from pathlib import Path
 from urllib.parse import quote_plus
 
 import undetected_chromedriver as uc
+from selenium import webdriver
+from selenium.common.exceptions import WebDriverException
+from selenium.webdriver.chrome.options import Options as SeleniumChromeOptions
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
@@ -59,6 +67,25 @@ LIXO_ICONES = re.compile(
 
 # Multiplicador de tempo para cada velocidade
 VELOCIDADES = {"fast": 0.4, "normal": 1.0, "slow": 2.0}
+APLICATIVOS_PLANILHA_MACOS = ("Numbers", "Microsoft Excel", "LibreOffice", "OpenOffice")
+
+
+@dataclass(frozen=True)
+class AreaExibicao:
+    nome: str
+    x: int
+    y: int
+    largura: int
+    altura: int
+    principal: bool = False
+
+
+@dataclass(frozen=True)
+class JanelaNavegador:
+    x: int
+    y: int
+    largura: int
+    altura: int
 
 
 def detectar_chrome_major() -> int | None:
@@ -166,6 +193,9 @@ def _legacy_detectar_chrome_major_windows() -> int | None:
         pass
 
     candidatos = [
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        Path("/usr/bin/google-chrome"),
+        Path("/usr/local/bin/google-chrome"),
         Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
         Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Google/Chrome/Application/chrome.exe",
         Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
@@ -189,6 +219,355 @@ def _legacy_detectar_chrome_major_windows() -> int | None:
             return int(match.group(1))
 
     return None
+
+
+def literal_applescript(texto: str) -> str:
+    texto_escapado = texto.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{texto_escapado}"'
+
+
+def aplicativo_macos_existe(nome: str) -> bool:
+    return subprocess.run(
+        ["osascript", "-e", f"id of application {literal_applescript(nome)}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+
+
+def escolher_aplicativo_planilha_macos(preferencia: str) -> str | None:
+    preferencia = preferencia.strip()
+    if preferencia and preferencia.lower() not in {"auto", "padrao", "default"}:
+        return preferencia
+
+    for aplicativo in APLICATIVOS_PLANILHA_MACOS:
+        if aplicativo_macos_existe(aplicativo):
+            return aplicativo
+
+    return None
+
+
+def posicionar_aplicativo_macos(aplicativo: str, area: AreaExibicao) -> None:
+    script = f"""
+tell application {literal_applescript(aplicativo)} to activate
+delay 0.5
+tell application "System Events"
+    repeat 20 times
+        if exists process {literal_applescript(aplicativo)} then
+            tell process {literal_applescript(aplicativo)}
+                set frontmost to true
+                if (count of windows) > 0 then
+                    set position of front window to {{{area.x}, {area.y}}}
+                    set size of front window to {{{area.largura}, {area.altura}}}
+                    return "ok"
+                end if
+            end tell
+        end if
+        delay 0.5
+    end repeat
+end tell
+return "timeout"
+"""
+    resultado = subprocess.run(
+        ["osascript", "-e", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    if resultado.returncode != 0:
+        print("  Aviso: nao foi possivel posicionar a planilha. Verifique a permissao de Acessibilidade do macOS.")
+
+
+def abrir_arquivo(
+    caminho: Path,
+    area: AreaExibicao | None = None,
+    aplicativo_planilha: str = "auto",
+    tela_cheia: bool = False,
+) -> None:
+    """Abre o arquivo gerado em aplicativo externo de planilha quando possivel."""
+    if sys.platform == "darwin":
+        aplicativo = escolher_aplicativo_planilha_macos(aplicativo_planilha)
+        if aplicativo:
+            resultado = subprocess.run(["open", "-a", aplicativo, str(caminho)], check=False)
+            if resultado.returncode != 0:
+                print(
+                    f"  Aviso: nao foi possivel abrir com {aplicativo}. "
+                    "A planilha nao foi aberta pelo aplicativo padrao para evitar preview interno."
+                )
+                return
+            if area is not None and tela_cheia:
+                posicionar_aplicativo_macos(aplicativo, area)
+            return
+
+        print(
+            "  Aviso: nenhum aplicativo de planilha foi localizado. "
+            "Instale Numbers/Excel/LibreOffice ou use --planilha-app com o nome do aplicativo. "
+            "A planilha nao foi aberta pelo aplicativo padrao para evitar preview interno."
+        )
+    elif os.name == "nt":
+        os.startfile(caminho)
+    else:
+        subprocess.run(["xdg-open", str(caminho)], check=False)
+
+
+def porta_livre_local() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def detectar_areas_exibicao_macos() -> list[AreaExibicao]:
+    """Detecta monitores no macOS usando AppKit via JavaScript for Automation."""
+    script = r"""
+ObjC.import("AppKit");
+const screens = $.NSScreen.screens;
+const main = $.NSScreen.mainScreen;
+const result = [];
+
+for (let i = 0; i < screens.count; i++) {
+  const screen = screens.objectAtIndex(i);
+  const frame = screen.frame;
+  const visible = screen.visibleFrame;
+  result.push({
+    index: i,
+    name: ObjC.unwrap(screen.localizedName),
+    main: screen.isEqual(main),
+    frame: {
+      x: frame.origin.x,
+      y: frame.origin.y,
+      width: frame.size.width,
+      height: frame.size.height
+    },
+    visible: {
+      x: visible.origin.x,
+      y: visible.origin.y,
+      width: visible.size.width,
+      height: visible.size.height
+    }
+  });
+}
+
+JSON.stringify(result);
+"""
+    try:
+        saida = subprocess.check_output(
+            ["osascript", "-l", "JavaScript", "-e", script],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    try:
+        telas = json.loads(saida)
+    except json.JSONDecodeError:
+        return []
+
+    if not telas:
+        return []
+
+    tela_principal = next((tela for tela in telas if tela.get("main")), telas[0])
+    frame_principal = tela_principal["frame"]
+    topo_principal = float(frame_principal["y"]) + float(frame_principal["height"])
+    areas: list[AreaExibicao] = []
+
+    for tela in telas:
+        visivel = tela.get("visible") or tela.get("frame")
+        largura = int(round(float(visivel["width"])))
+        altura = int(round(float(visivel["height"])))
+        topo_visivel = float(visivel["y"]) + float(visivel["height"])
+
+        areas.append(
+            AreaExibicao(
+                nome=str(tela.get("name") or f"Monitor {len(areas) + 1}"),
+                x=int(round(float(visivel["x"]))),
+                y=int(round(topo_principal - topo_visivel)),
+                largura=largura,
+                altura=altura,
+                principal=bool(tela.get("main")),
+            )
+        )
+
+    return areas
+
+
+def detectar_areas_exibicao() -> list[AreaExibicao]:
+    if sys.platform == "darwin":
+        return detectar_areas_exibicao_macos()
+
+    return [AreaExibicao(nome="Monitor principal", x=0, y=0, largura=1920, altura=1080, principal=True)]
+
+
+def selecionar_area_exibicao(alvo: str) -> AreaExibicao:
+    areas = detectar_areas_exibicao()
+    if not areas:
+        print("  Aviso: nao foi possivel detectar monitores; usando area padrao 1920x1080.")
+        return AreaExibicao(nome="Area padrao", x=0, y=0, largura=1920, altura=1080, principal=True)
+
+    alvo_normalizado = alvo.strip().lower()
+    if alvo_normalizado in {"principal", "primary", "main"}:
+        return next((area for area in areas if area.principal), areas[0])
+
+    if alvo_normalizado in {"secundario", "secondary", "estendido", "extended", "externo"}:
+        secundaria = next((area for area in areas if not area.principal), None)
+        if secundaria:
+            return secundaria
+        print("  Aviso: monitor secundario nao encontrado; se a tela estiver espelhada, o macOS mostra apenas uma area.")
+        return areas[0]
+
+    if alvo_normalizado.isdigit():
+        indice = int(alvo_normalizado) - 1
+        if 0 <= indice < len(areas):
+            return areas[indice]
+        print(f"  Aviso: monitor {alvo} nao encontrado; usando monitor secundario quando disponivel.")
+        secundaria = next((area for area in areas if not area.principal), None)
+        return secundaria or areas[0]
+
+    print(f"  Aviso: monitor '{alvo}' invalido; usando monitor secundario quando disponivel.")
+    secundaria = next((area for area in areas if not area.principal), None)
+    return secundaria or areas[0]
+
+
+def calcular_janelas(area: AreaExibicao, quantidade: int = 6, colunas: int = 3, linhas: int = 2) -> list[JanelaNavegador]:
+    largura_base = area.largura // colunas
+    altura_base = area.altura // linhas
+    janelas: list[JanelaNavegador] = []
+
+    for indice in range(quantidade):
+        coluna = indice % colunas
+        linha = indice // colunas
+        largura = largura_base if coluna < colunas - 1 else area.largura - (largura_base * (colunas - 1))
+        altura = altura_base if linha < linhas - 1 else area.altura - (altura_base * (linhas - 1))
+
+        janelas.append(
+            JanelaNavegador(
+                x=area.x + (coluna * largura_base),
+                y=area.y + (linha * altura_base),
+                largura=largura,
+                altura=altura,
+            )
+        )
+
+    return janelas
+
+
+def adicionar_argumentos_janela(opcoes, janela: JanelaNavegador | None) -> None:
+    if janela is None:
+        return
+    opcoes.add_argument(f"--window-position={janela.x},{janela.y}")
+    opcoes.add_argument(f"--window-size={janela.largura},{janela.altura}")
+
+
+def aplicar_retangulo_janela(navegador: webdriver.Chrome, janela: JanelaNavegador | None) -> None:
+    if janela is None:
+        return
+
+    try:
+        navegador.set_window_rect(janela.x, janela.y, janela.largura, janela.altura)
+    except WebDriverException:
+        try:
+            navegador.set_window_position(janela.x, janela.y)
+            navegador.set_window_size(janela.largura, janela.altura)
+        except WebDriverException:
+            pass
+
+
+def criar_navegador_chrome_macos_devtools(janela: JanelaNavegador | None = None) -> webdriver.Chrome:
+    """Abre Chrome visivel como processo normal e conecta Selenium via DevTools."""
+    chrome_mac = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if not chrome_mac.exists():
+        raise FileNotFoundError(str(chrome_mac))
+
+    porta = porta_livre_local()
+    perfil = tempfile.mkdtemp(prefix="script-basico-chrome-")
+    argumentos_janela = []
+    if janela is not None:
+        argumentos_janela = [
+            f"--window-position={janela.x},{janela.y}",
+            f"--window-size={janela.largura},{janela.altura}",
+        ]
+
+    processo = subprocess.Popen(
+        [
+            str(chrome_mac),
+            f"--remote-debugging-port={porta}",
+            f"--user-data-dir={perfil}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            *argumentos_janela,
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        limite = time.monotonic() + 20
+        while time.monotonic() < limite:
+            opcoes = SeleniumChromeOptions()
+            opcoes.add_experimental_option("debuggerAddress", f"127.0.0.1:{porta}")
+            try:
+                navegador = webdriver.Chrome(options=opcoes)
+                navegador._chrome_process = processo
+                navegador._chrome_profile = perfil
+                aplicar_retangulo_janela(navegador, janela)
+                return navegador
+            except WebDriverException:
+                time.sleep(0.5)
+        raise TimeoutError("Chrome DevTools nao ficou pronto em 20s.")
+    except Exception:
+        processo.terminate()
+        try:
+            processo.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            processo.kill()
+        shutil.rmtree(perfil, ignore_errors=True)
+        raise
+
+
+def criar_navegador_chrome(janela: JanelaNavegador | None = None) -> webdriver.Chrome:
+    """Cria Chrome via undetected-chromedriver e recorre ao Selenium padrao se necessario."""
+    versao_chrome = detectar_chrome_major()
+
+    if sys.platform == "darwin" and os.environ.get("USAR_UNDETECTED_CHROMEDRIVER") != "1":
+        return criar_navegador_chrome_macos_devtools(janela)
+
+    if sys.platform != "darwin" or os.environ.get("USAR_UNDETECTED_CHROMEDRIVER") == "1":
+        opcoes_uc = uc.ChromeOptions()
+        opcoes_uc.add_argument("--no-sandbox")
+        opcoes_uc.add_argument("--disable-infobars")
+        adicionar_argumentos_janela(opcoes_uc, janela)
+
+        try:
+            if versao_chrome:
+                navegador = uc.Chrome(options=opcoes_uc, version_main=versao_chrome)
+            else:
+                navegador = uc.Chrome(options=opcoes_uc)
+            aplicar_retangulo_janela(navegador, janela)
+            return navegador
+        except WebDriverException as erro:
+            print(f"  Aviso: undetected-chromedriver falhou ({erro.__class__.__name__}); usando Selenium Chrome.")
+
+    opcoes_selenium = SeleniumChromeOptions()
+    opcoes_selenium.add_argument("--no-sandbox")
+    opcoes_selenium.add_argument("--disable-infobars")
+    opcoes_selenium.add_argument("--disable-blink-features=AutomationControlled")
+    adicionar_argumentos_janela(opcoes_selenium, janela)
+    opcoes_selenium.add_experimental_option("excludeSwitches", ["enable-automation"])
+    opcoes_selenium.add_experimental_option("useAutomationExtension", False)
+
+    navegador = webdriver.Chrome(options=opcoes_selenium)
+    aplicar_retangulo_janela(navegador, janela)
+    try:
+        navegador.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"},
+        )
+    except WebDriverException:
+        pass
+    return navegador
 
 
 # ╚════════════════════════════════════════════════════════════════
@@ -240,22 +619,29 @@ def primeira_data(texto: str) -> str:
 # ╚════════════════════════════════════════════════════════════════
 
 class Demo:
-    def __init__(self, velocidade="normal", manual=False, termo="medicamento de alto custo"):
+    def __init__(
+        self,
+        velocidade="normal",
+        manual=False,
+        termo="medicamento de alto custo",
+        monitor="secundario",
+        planilha_app="auto",
+    ):
         self.ritmo = VELOCIDADES[velocidade]
         self.manual = manual
         self.termo = termo
+        self.monitor = monitor
+        self.planilha_app = planilha_app
         self.resultados: list[Ementa] = []
         self.lock = threading.Lock()
-        self.navegadores: list[uc.Chrome] = []
+        self.navegadores: list[webdriver.Chrome] = []
 
     # ── Gerenciamento de navegadores ──────────────────────────────
 
-    def abrir_navegador(self, x: int, y: int) -> uc.Chrome:
-        """Abre um Chrome posicionado na coordenada (x, y) da tela."""
-        opcoes = criar_chrome_options()
-        navegador = abrir_chrome(opcoes)
-        navegador.set_window_position(x, y)
-        navegador.set_window_size(640, 500)
+    def abrir_navegador(self, janela: JanelaNavegador) -> webdriver.Chrome:
+        """Abre um Chrome posicionado e redimensionado na area calculada."""
+        navegador = criar_navegador_chrome(janela)
+        aplicar_retangulo_janela(navegador, janela)
         self.navegadores.append(navegador)
         return navegador
 
@@ -371,64 +757,72 @@ class Demo:
 
         resultados = []
         try:
-            campo_busca = WebDriverWait(navegador, 15).until(
+            campo_busca = WebDriverWait(navegador, 180).until(
                 EC.presence_of_element_located((By.ID, "pesquisaLivre"))
             )
+            campo_busca.clear()
             self.digitar(campo_busca, self.termo)
             campo_busca.send_keys(Keys.RETURN)
-            time.sleep(8 * self.ritmo)
-            WebDriverWait(navegador, 20).until(lambda d: len(d.page_source) > 50000)
+            limite = time.monotonic() + 180
 
-            html = BeautifulSoup(navegador.page_source, "lxml")
+            while time.monotonic() < limite:
+                resultados = []
+                html = BeautifulSoup(navegador.page_source, "lxml")
 
-            for item in html.select(".itemlistadocumentos")[:8]:
-                colunas = item.select("[class*='col-sm-']")
-                if len(colunas) < 3:
-                    continue
+                for item in html.select(".itemlistadocumentos")[:8]:
+                    colunas = item.select("[class*='col-sm-']")
+                    if len(colunas) < 3:
+                        continue
 
-                # Coluna de metadados (processo, ministro, datas)
-                processo = ""
-                classe = ""
-                relator = ""
-                data_decisao = ""
-                data_publicacao = ""
+                    # Coluna de metadados (processo, ministro, datas)
+                    processo = ""
+                    classe = ""
+                    relator = ""
+                    data_decisao = ""
+                    data_publicacao = ""
 
-                for div in colunas[1].select("div"):
-                    texto = div.get_text(strip=True)
-                    if re.match(r"(REsp|AgInt|AREsp|HC|RMS|EDcl|CC|AgRg|RHC)", texto):
-                        processo = texto
-                        match_classe = re.match(r"([A-Za-z\s]+)", texto)
-                        classe = match_classe.group(1).strip() if match_classe else ""
-                    elif texto.startswith("Ministr"):
-                        relator = texto.replace("Ministro ", "Min. ").replace("Ministra ", "Min. ")[:80]
-                    elif "Decisão:" in texto:
-                        data_decisao = primeira_data(texto)
-                    elif texto.startswith("DJe") or texto.startswith("DJEN"):
-                        data_publicacao = primeira_data(texto)
+                    for div in colunas[1].select("div"):
+                        texto = div.get_text(strip=True)
+                        if re.match(r"(REsp|AgInt|AREsp|HC|RMS|EDcl|CC|AgRg|RHC|MS|PET)", texto):
+                            processo = texto
+                            match_classe = re.match(r"([A-Za-zÀ-ÿ\s]+)", texto)
+                            classe = match_classe.group(1).strip() if match_classe else ""
+                        elif texto.startswith("Ministr"):
+                            relator = texto.replace("Ministro ", "Min. ").replace("Ministra ", "Min. ")[:80]
+                        elif "Decisão:" in texto:
+                            data_decisao = primeira_data(texto)
+                        elif texto.startswith("DJe") or texto.startswith("DJEN"):
+                            data_publicacao = primeira_data(texto)
 
-                # Coluna da ementa
-                indicador_el = colunas[2].select_one("[class*='indica']")
-                indicador = indicador_el.get_text(strip=True) if indicador_el else ""
+                    # Coluna da ementa
+                    indicador_el = colunas[2].select_one("[class*='indica']")
+                    indicador = indicador_el.get_text(strip=True) if indicador_el else ""
 
-                ementa_el = colunas[2].select_one(".clsEmentaCompleta") or colunas[2].select_one(".clsResumoEmenta")
-                ementa = (ementa_el.get_text(" ", strip=True) if ementa_el else colunas[2].get_text(" ", strip=True))[:1200]
+                    ementa_el = colunas[2].select_one(".clsEmentaCompleta") or colunas[2].select_one(".clsResumoEmenta")
+                    ementa = (ementa_el.get_text(" ", strip=True) if ementa_el else colunas[2].get_text(" ", strip=True))[:1200]
 
-                # Link para o documento completo
-                link_el = item.select_one("a[href*='doc.jsp']")
-                link = f"https://scon.stj.jus.br{link_el['href']}" if link_el and link_el.get("href") else navegador.current_url
+                    # Link para o documento completo
+                    link_el = item.select_one("a[href*='doc.jsp']")
+                    link = f"https://scon.stj.jus.br{link_el['href']}" if link_el and link_el.get("href") else navegador.current_url
 
-                if len(ementa) > 30:
-                    resultados.append(Ementa(
-                        fonte="STJ", tribunal="STJ", classe=classe,
-                        processo=processo, relator=relator, orgao_julgador="",
-                        data_julgamento=data_decisao, data_publicacao=data_publicacao,
-                        ementa=ementa, assuntos=indicador,
-                        link=link,
-                    ))
+                    if len(ementa) > 30:
+                        resultados.append(Ementa(
+                            fonte="STJ", tribunal="STJ", classe=classe,
+                            processo=processo, relator=relator, orgao_julgador="",
+                            data_julgamento=data_decisao, data_publicacao=data_publicacao,
+                            ementa=ementa, assuntos=indicador,
+                            link=link,
+                        ))
+
+                if resultados:
+                    break
+                time.sleep(2)
 
             if resultados:
                 print(f"[STJ] {len(resultados)} extraídas")
                 self.salvar_resultados(resultados)
+            else:
+                print(f"[STJ] Erro: nenhum resultado parseado em 180s. Título atual: {navegador.title}")
         except Exception as e:
             print(f"[STJ] Erro: {e}")
 
@@ -970,11 +1364,17 @@ class Demo:
 
         self.pausar("Abrir os 6 navegadores?")
 
-        # Posições em grade 3x2
-        posicoes = [(0, 0), (650, 0), (1300, 0), (0, 540), (650, 540), (1300, 540)]
+        area = selecionar_area_exibicao(self.monitor)
+        print(
+            f"  Monitor alvo: {area.nome} "
+            f"({area.largura}x{area.altura} em x={area.x}, y={area.y})"
+        )
+
+        # Grade 3x2 ocupando a area disponivel do monitor alvo.
+        janelas_calculadas = calcular_janelas(area)
         navegadores = []
-        for i, (x, y) in enumerate(posicoes):
-            navegadores.append(self.abrir_navegador(x, y))
+        for i, janela in enumerate(janelas_calculadas):
+            navegadores.append(self.abrir_navegador(janela))
             print(f"  Navegador {i + 1}/6")
             time.sleep(2)
 
@@ -999,7 +1399,7 @@ class Demo:
                 if self.resultados:
                     caminho = self.gerar_excel()
                     print(f"  Excel atualizado: {caminho.name}")
-                    os.startfile(caminho)
+                    abrir_arquivo(caminho, area=area, aplicativo_planilha=self.planilha_app, tela_cheia=True)
         else:
             # Modo automático: todas em paralelo
             print("\n  Buscando em paralelo...")
@@ -1026,17 +1426,27 @@ class Demo:
         if self.resultados:
             caminho = self.gerar_excel()
             print(f"\n  Arquivo: {caminho}")
-            os.startfile(caminho)
+            abrir_arquivo(caminho, area=area, aplicativo_planilha=self.planilha_app, tela_cheia=True)
 
         # Encerramento
         self.pausar("Fechar navegadores?")
         if not self.manual:
             time.sleep(5)
         for navegador in self.navegadores:
+            processo_chrome = getattr(navegador, "_chrome_process", None)
+            perfil_chrome = getattr(navegador, "_chrome_profile", None)
             try:
                 navegador.quit()
             except Exception:
                 pass
+            if processo_chrome is not None:
+                processo_chrome.terminate()
+                try:
+                    processo_chrome.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    processo_chrome.kill()
+            if perfil_chrome:
+                shutil.rmtree(perfil_chrome, ignore_errors=True)
         print("\n  Demo finalizada.")
         return caminho
 
@@ -1056,6 +1466,16 @@ if __name__ == "__main__":
                         help="Modo passo a passo com pausas")
     parser.add_argument("--termo", default="medicamento de alto custo",
                         help="Termo de busca jurídica")
+    parser.add_argument("--monitor", default="secundario",
+                        help="Monitor para abrir as 6 telas: secundario, principal ou numero do monitor (1, 2, ...)")
+    parser.add_argument("--planilha-app", default="auto",
+                        help='Aplicativo externo para abrir o XLSX; no macOS, auto prefere Numbers quando instalado')
     args = parser.parse_args()
 
-    Demo(args.speed, args.manual, args.termo).executar()
+    Demo(
+        velocidade=args.speed,
+        manual=args.manual,
+        termo=args.termo,
+        monitor=args.monitor,
+        planilha_app=args.planilha_app,
+    ).executar()
