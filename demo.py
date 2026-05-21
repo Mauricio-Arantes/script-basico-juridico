@@ -12,6 +12,8 @@ Uso:
     uv run python demo.py                  # modo automático (tudo em paralelo)
     uv run python demo.py --manual         # passo a passo com pausas
     uv run python demo.py --speed slow     # mais lento para narrar
+    uv run python demo.py --speed turbo    # reduz pausas visuais
+    uv run python demo.py --headless       # usa headless nas fontes compativeis
     uv run python demo.py --termo "dano moral"   # outro tema de busca
 """
 
@@ -36,7 +38,7 @@ from urllib.parse import quote_plus
 
 import undetected_chromedriver as uc
 from selenium import webdriver
-from selenium.common.exceptions import WebDriverException
+from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.chrome.options import Options as SeleniumChromeOptions
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -66,8 +68,10 @@ LIXO_ICONES = re.compile(
 )
 
 # Multiplicador de tempo para cada velocidade
-VELOCIDADES = {"fast": 0.4, "normal": 1.0, "slow": 2.0}
+VELOCIDADES = {"turbo": 0.15, "fast": 0.4, "normal": 1.0, "slow": 2.0}
 APLICATIVOS_PLANILHA_MACOS = ("Numbers", "Microsoft Excel", "LibreOffice", "OpenOffice")
+TIMEOUT_FONTE_SEGUNDOS = 120
+FONTES_VISIVEIS_NO_HEADLESS = {"STJ", "JusBrasil"}
 
 
 @dataclass(frozen=True)
@@ -460,6 +464,13 @@ def adicionar_argumentos_janela(opcoes, janela: JanelaNavegador | None) -> None:
     opcoes.add_argument(f"--window-size={janela.largura},{janela.altura}")
 
 
+def adicionar_argumentos_headless(opcoes, headless: bool) -> None:
+    if not headless:
+        return
+    opcoes.add_argument("--headless=new")
+    opcoes.add_argument("--disable-gpu")
+
+
 def aplicar_retangulo_janela(navegador: webdriver.Chrome, janela: JanelaNavegador | None) -> None:
     if janela is None:
         return
@@ -474,7 +485,10 @@ def aplicar_retangulo_janela(navegador: webdriver.Chrome, janela: JanelaNavegado
             pass
 
 
-def criar_navegador_chrome_macos_devtools(janela: JanelaNavegador | None = None) -> webdriver.Chrome:
+def criar_navegador_chrome_macos_devtools(
+    janela: JanelaNavegador | None = None,
+    headless: bool = False,
+) -> webdriver.Chrome:
     """Abre Chrome visivel como processo normal e conecta Selenium via DevTools."""
     chrome_mac = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     if not chrome_mac.exists():
@@ -488,6 +502,9 @@ def criar_navegador_chrome_macos_devtools(janela: JanelaNavegador | None = None)
             f"--window-position={janela.x},{janela.y}",
             f"--window-size={janela.largura},{janela.altura}",
         ]
+    argumentos_headless = []
+    if headless:
+        argumentos_headless = ["--headless=new", "--disable-gpu"]
 
     processo = subprocess.Popen(
         [
@@ -496,6 +513,7 @@ def criar_navegador_chrome_macos_devtools(janela: JanelaNavegador | None = None)
             f"--user-data-dir={perfil}",
             "--no-first-run",
             "--no-default-browser-check",
+            *argumentos_headless,
             *argumentos_janela,
             "about:blank",
         ],
@@ -527,17 +545,21 @@ def criar_navegador_chrome_macos_devtools(janela: JanelaNavegador | None = None)
         raise
 
 
-def criar_navegador_chrome(janela: JanelaNavegador | None = None) -> webdriver.Chrome:
+def criar_navegador_chrome(
+    janela: JanelaNavegador | None = None,
+    headless: bool = False,
+) -> webdriver.Chrome:
     """Cria Chrome via undetected-chromedriver e recorre ao Selenium padrao se necessario."""
     versao_chrome = detectar_chrome_major()
 
     if sys.platform == "darwin" and os.environ.get("USAR_UNDETECTED_CHROMEDRIVER") != "1":
-        return criar_navegador_chrome_macos_devtools(janela)
+        return criar_navegador_chrome_macos_devtools(janela, headless=headless)
 
     if sys.platform != "darwin" or os.environ.get("USAR_UNDETECTED_CHROMEDRIVER") == "1":
         opcoes_uc = uc.ChromeOptions()
         opcoes_uc.add_argument("--no-sandbox")
         opcoes_uc.add_argument("--disable-infobars")
+        adicionar_argumentos_headless(opcoes_uc, headless)
         adicionar_argumentos_janela(opcoes_uc, janela)
 
         try:
@@ -554,6 +576,7 @@ def criar_navegador_chrome(janela: JanelaNavegador | None = None) -> webdriver.C
     opcoes_selenium.add_argument("--no-sandbox")
     opcoes_selenium.add_argument("--disable-infobars")
     opcoes_selenium.add_argument("--disable-blink-features=AutomationControlled")
+    adicionar_argumentos_headless(opcoes_selenium, headless)
     adicionar_argumentos_janela(opcoes_selenium, janela)
     opcoes_selenium.add_experimental_option("excludeSwitches", ["enable-automation"])
     opcoes_selenium.add_experimental_option("useAutomationExtension", False)
@@ -614,6 +637,27 @@ def primeira_data(texto: str) -> str:
     return match.group(0) if match else ""
 
 
+def pagina_indica_captcha(navegador: webdriver.Chrome) -> bool:
+    try:
+        amostra = f"{navegador.title}\n{navegador.page_source[:20000]}".lower()
+    except WebDriverException:
+        return False
+
+    termos = (
+        "captcha",
+        "recaptcha",
+        "hcaptcha",
+        "cloudflare",
+        "challenge",
+        "nao sou um robo",
+        "não sou um robô",
+        "verifique que voce",
+        "verifique que você",
+        "checking your browser",
+    )
+    return any(termo in amostra for termo in termos)
+
+
 # ╚════════════════════════════════════════════════════════════════
 # Classe principal
 # ╚════════════════════════════════════════════════════════════════
@@ -626,29 +670,67 @@ class Demo:
         termo="medicamento de alto custo",
         monitor="secundario",
         planilha_app="auto",
+        headless=False,
     ):
         self.ritmo = VELOCIDADES[velocidade]
+        self.velocidade = velocidade
         self.manual = manual
         self.termo = termo
         self.monitor = monitor
         self.planilha_app = planilha_app
+        self.headless = headless
         self.resultados: list[Ementa] = []
         self.lock = threading.Lock()
         self.navegadores: list[webdriver.Chrome] = []
 
     # ── Gerenciamento de navegadores ──────────────────────────────
 
-    def abrir_navegador(self, janela: JanelaNavegador) -> webdriver.Chrome:
+    def fonte_roda_headless(self, nome: str) -> bool:
+        return self.headless and nome not in FONTES_VISIVEIS_NO_HEADLESS
+
+    def abrir_navegador(self, janela: JanelaNavegador, headless: bool | None = None) -> webdriver.Chrome:
         """Abre um Chrome posicionado e redimensionado na area calculada."""
-        navegador = criar_navegador_chrome(janela)
+        navegador = criar_navegador_chrome(janela, headless=self.headless if headless is None else headless)
         aplicar_retangulo_janela(navegador, janela)
         self.navegadores.append(navegador)
         return navegador
+
+    def encerrar_navegador(self, navegador: webdriver.Chrome) -> None:
+        processo_chrome = getattr(navegador, "_chrome_process", None)
+        perfil_chrome = getattr(navegador, "_chrome_profile", None)
+        try:
+            navegador.quit()
+        except Exception:
+            pass
+        if processo_chrome is not None:
+            processo_chrome.terminate()
+            try:
+                processo_chrome.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                processo_chrome.kill()
+        if perfil_chrome:
+            shutil.rmtree(perfil_chrome, ignore_errors=True)
+
+    def iniciar_fonte(self, nome: str, funcao, navegador: webdriver.Chrome) -> threading.Thread:
+        thread = threading.Thread(target=funcao, args=(navegador,), name=f"fonte-{nome}", daemon=True)
+        thread.start()
+        return thread
+
+    def aguardar_fonte(self, nome: str, thread: threading.Thread, navegador: webdriver.Chrome) -> None:
+        thread.join(timeout=TIMEOUT_FONTE_SEGUNDOS)
+        if not thread.is_alive():
+            return
+
+        print(f"  [{nome}] Tempo limite de {TIMEOUT_FONTE_SEGUNDOS}s atingido; seguindo sem travar a demo.")
+        self.encerrar_navegador(navegador)
 
     # ── Interação ─────────────────────────────────────────────────
 
     def digitar(self, elemento, texto: str):
         """Digita caractere por caractere (efeito visual para a apresentação)."""
+        if self.headless:
+            elemento.send_keys(texto)
+            return
         for caractere in texto:
             elemento.send_keys(caractere)
             time.sleep(0.03 * self.ritmo)
@@ -656,6 +738,17 @@ class Demo:
     def aguardar(self, multiplicador=1.0):
         """Pausa proporcional à velocidade escolhida."""
         time.sleep(self.ritmo * multiplicador)
+
+    def pausa_visual(self, segundos: float) -> None:
+        if self.headless:
+            return
+        time.sleep(segundos * self.ritmo)
+
+    def pausa_operacional_curta(self, segundos: float) -> None:
+        if self.headless or self.velocidade == "turbo":
+            time.sleep(min(segundos, 0.2))
+            return
+        time.sleep(segundos)
 
     def pausar(self, mensagem: str):
         """No modo manual, espera o apresentador pressionar Enter."""
@@ -687,7 +780,7 @@ class Demo:
             f"&plural=true&buscaExata=true&page=1&pageSize=10"
             f"&queryString={termo_url}&sort=_score&sortBy=desc"
         )
-        time.sleep(6 * self.ritmo)
+        self.pausa_visual(6)
 
         resultados = []
         try:
@@ -753,21 +846,33 @@ class Demo:
         """
         print("\n[STJ] Buscando...")
         navegador.get("https://scon.stj.jus.br/SCON/")
-        time.sleep(5 * self.ritmo)
+        self.pausa_visual(5)
 
         resultados = []
         try:
-            campo_busca = WebDriverWait(navegador, 180).until(
-                EC.presence_of_element_located((By.ID, "pesquisaLivre"))
-            )
+            try:
+                campo_busca = WebDriverWait(navegador, TIMEOUT_FONTE_SEGUNDOS).until(
+                    EC.presence_of_element_located((By.ID, "pesquisaLivre"))
+                )
+            except TimeoutException:
+                if pagina_indica_captcha(navegador):
+                    print("[STJ] Captcha ou desafio anti-bot nao resolvido dentro do tempo limite; seguindo sem travar.")
+                else:
+                    print(f"[STJ] Campo de busca nao carregou em {TIMEOUT_FONTE_SEGUNDOS}s; seguindo sem travar.")
+                return
+
             campo_busca.clear()
             self.digitar(campo_busca, self.termo)
             campo_busca.send_keys(Keys.RETURN)
-            limite = time.monotonic() + 180
+            limite = time.monotonic() + TIMEOUT_FONTE_SEGUNDOS
 
             while time.monotonic() < limite:
                 resultados = []
                 html = BeautifulSoup(navegador.page_source, "lxml")
+
+                if pagina_indica_captcha(navegador):
+                    print("[STJ] Captcha ou desafio anti-bot detectado apos a busca; seguindo sem travar.")
+                    return
 
                 for item in html.select(".itemlistadocumentos")[:8]:
                     colunas = item.select("[class*='col-sm-']")
@@ -816,13 +921,13 @@ class Demo:
 
                 if resultados:
                     break
-                time.sleep(2)
+                self.pausa_operacional_curta(2)
 
             if resultados:
                 print(f"[STJ] {len(resultados)} extraídas")
                 self.salvar_resultados(resultados)
             else:
-                print(f"[STJ] Erro: nenhum resultado parseado em 180s. Título atual: {navegador.title}")
+                print(f"[STJ] Erro: nenhum resultado parseado em {TIMEOUT_FONTE_SEGUNDOS}s. Título atual: {navegador.title}")
         except Exception as e:
             print(f"[STJ] Erro: {e}")
 
@@ -834,7 +939,7 @@ class Demo:
         """
         print("\n[TJDFT] Buscando...")
         navegador.get("https://jurisdf.tjdft.jus.br/")
-        time.sleep(5 * self.ritmo)
+        self.pausa_visual(5)
 
         resultados = []
         try:
@@ -843,7 +948,7 @@ class Demo:
             )
             self.digitar(campo_busca, self.termo)
             campo_busca.send_keys(Keys.RETURN)
-            time.sleep(8 * self.ritmo)
+            self.pausa_visual(8)
             WebDriverWait(navegador, 20).until(lambda d: len(d.page_source) > 50000)
             time.sleep(2)
 
@@ -916,7 +1021,7 @@ class Demo:
         print("\n[LexML] Buscando...")
         termo_url = quote_plus(self.termo)
         navegador.get(f"https://www.lexml.gov.br/busca/search?keyword={termo_url}&f1-tipoDocumento=Jurisprud%C3%AAncia")
-        time.sleep(6 * self.ritmo)
+        self.pausa_visual(6)
 
         # Mapa para abreviar nomes de tribunais
         ABREVIACAO_TRIBUNAL = {
@@ -1017,7 +1122,7 @@ class Demo:
         print("\n[JusBrasil] Buscando...")
         termo_url = quote_plus(self.termo)
         navegador.get(f"https://www.jusbrasil.com.br/jurisprudencia/busca?q={termo_url}")
-        time.sleep(6 * self.ritmo)
+        self.pausa_visual(6)
 
         resultados = []
         try:
@@ -1078,7 +1183,7 @@ class Demo:
 
         # Navegar no browser para efeito visual
         navegador.get("https://eproc1g.tjsp.jus.br/eproc/externo_controlador.php?acao=jurisprudencia@jurisprudencia/pesquisar")
-        time.sleep(3 * self.ritmo)
+        self.pausa_visual(3)
 
         # Extrair via HTTP direto (mais confiável que depender do JS do browser)
         resultados = []
@@ -1106,7 +1211,7 @@ class Demo:
 
             # Atualizar o browser para mostrar os resultados
             navegador.get(url.replace("listar_resultados", "pesquisar"))
-            time.sleep(2)
+            self.pausa_visual(2)
 
             soup = BeautifulSoup(html_text, "lxml")
             processos_vistos = set()
@@ -1360,6 +1465,9 @@ class Demo:
         print("=" * 60)
         print(f'  DEMO: Extração Jurídica — "{self.termo}"')
         print("  Fontes: STF · STJ · TJSP · TJDFT · LexML · JusBrasil")
+        if self.headless:
+            print("  Modo: headless nas fontes compativeis")
+            print("  STJ e JusBrasil permanecem visiveis para preservar captcha/desafios anti-bot.")
         print("=" * 60)
 
         self.pausar("Abrir os 6 navegadores?")
@@ -1372,19 +1480,25 @@ class Demo:
 
         # Grade 3x2 ocupando a area disponivel do monitor alvo.
         janelas_calculadas = calcular_janelas(area)
+        fontes_base = [
+            ("STF", self.extrair_stf),
+            ("STJ", self.extrair_stj),
+            ("TJSP", self.extrair_tjsp_eproc),
+            ("TJDFT", self.extrair_tjdft),
+            ("LexML", self.extrair_lexml),
+            ("JusBrasil", self.extrair_jusbrasil),
+        ]
+
         navegadores = []
-        for i, janela in enumerate(janelas_calculadas):
-            navegadores.append(self.abrir_navegador(janela))
+        for i, ((nome, _), janela) in enumerate(zip(fontes_base, janelas_calculadas)):
+            headless_fonte = self.fonte_roda_headless(nome)
+            navegadores.append(self.abrir_navegador(janela, headless=headless_fonte))
             print(f"  Navegador {i + 1}/6")
-            time.sleep(2)
+            self.pausa_operacional_curta(2)
 
         fontes = [
-            ("STF", self.extrair_stf, navegadores[0]),
-            ("STJ", self.extrair_stj, navegadores[1]),
-            ("TJSP", self.extrair_tjsp_eproc, navegadores[2]),
-            ("TJDFT", self.extrair_tjdft, navegadores[3]),
-            ("LexML", self.extrair_lexml, navegadores[4]),
-            ("JusBrasil", self.extrair_jusbrasil, navegadores[5]),
+            (nome, funcao, navegador)
+            for (nome, funcao), navegador in zip(fontes_base, navegadores)
         ]
 
         if self.manual:
@@ -1392,9 +1506,8 @@ class Demo:
             self.pausar("Iniciar buscas?")
             for nome, funcao, navegador in fontes:
                 self.pausar(f"Buscar em {nome}?")
-                thread = threading.Thread(target=funcao, args=(navegador,))
-                thread.start()
-                thread.join(timeout=120)
+                thread = self.iniciar_fonte(nome, funcao, navegador)
+                self.aguardar_fonte(nome, thread, navegador)
                 print(f"  Parcial: {len(self.resultados)} ementas")
                 if self.resultados:
                     caminho = self.gerar_excel()
@@ -1404,13 +1517,12 @@ class Demo:
             # Modo automático: todas em paralelo
             print("\n  Buscando em paralelo...")
             threads = []
-            for _, funcao, navegador in fontes:
-                thread = threading.Thread(target=funcao, args=(navegador,))
-                threads.append(thread)
-                thread.start()
-                time.sleep(0.5)
-            for thread in threads:
-                thread.join(timeout=120)
+            for nome, funcao, navegador in fontes:
+                thread = self.iniciar_fonte(nome, funcao, navegador)
+                threads.append((nome, thread, navegador))
+                self.pausa_operacional_curta(0.5)
+            for nome, thread, navegador in threads:
+                self.aguardar_fonte(nome, thread, navegador)
 
         # Resumo final
         print(f"\n{'=' * 60}")
@@ -1431,22 +1543,9 @@ class Demo:
         # Encerramento
         self.pausar("Fechar navegadores?")
         if not self.manual:
-            time.sleep(5)
+            self.pausa_operacional_curta(5)
         for navegador in self.navegadores:
-            processo_chrome = getattr(navegador, "_chrome_process", None)
-            perfil_chrome = getattr(navegador, "_chrome_profile", None)
-            try:
-                navegador.quit()
-            except Exception:
-                pass
-            if processo_chrome is not None:
-                processo_chrome.terminate()
-                try:
-                    processo_chrome.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    processo_chrome.kill()
-            if perfil_chrome:
-                shutil.rmtree(perfil_chrome, ignore_errors=True)
+            self.encerrar_navegador(navegador)
         print("\n  Demo finalizada.")
         return caminho
 
@@ -1460,8 +1559,10 @@ if __name__ == "__main__":
     uc.Chrome.__del__ = lambda self: None
 
     parser = argparse.ArgumentParser(description="Demo de extração jurídica ao vivo")
-    parser.add_argument("--speed", choices=["fast", "normal", "slow"], default="normal",
+    parser.add_argument("--speed", choices=["turbo", "fast", "normal", "slow"], default="normal",
                         help="Velocidade da demo")
+    parser.add_argument("--headless", action="store_true",
+                        help="Usa navegador sem janela nas fontes compativeis; STJ/JusBrasil ficam visiveis")
     parser.add_argument("--manual", action="store_true",
                         help="Modo passo a passo com pausas")
     parser.add_argument("--termo", default="medicamento de alto custo",
@@ -1478,4 +1579,5 @@ if __name__ == "__main__":
         termo=args.termo,
         monitor=args.monitor,
         planilha_app=args.planilha_app,
+        headless=args.headless,
     ).executar()

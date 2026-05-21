@@ -26,6 +26,20 @@ Modo apresentacao, com pausas:
 uv run python demo.py --manual --speed slow
 ```
 
+Modo mais rapido, mantendo os navegadores visiveis:
+
+```powershell
+uv run python demo.py --speed turbo
+```
+
+Modo headless nas fontes compativeis:
+
+```powershell
+uv run python demo.py --headless
+```
+
+No modo headless, STJ e JusBrasil continuam visiveis para preservar captcha/desafios anti-bot.
+
 Tema customizado:
 
 ```powershell
