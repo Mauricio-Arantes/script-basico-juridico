@@ -37,3 +37,13 @@ Os arquivos gerados ficam em `resultados/`.
 ## Observacao
 
 Esta demo usa Selenium e `undetected-chromedriver`, portanto depende da instalacao local do Google Chrome.
+
+No macOS, mantenha o Google Chrome instalado em:
+
+`/Applications/Google Chrome.app`
+
+Se necessario, force a versao principal do Chrome:
+
+```bash
+CHROME_VERSION_MAIN=148 uv run python demo.py --speed fast
+```

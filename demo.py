@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import re
 import subprocess
 import threading
@@ -61,11 +62,93 @@ VELOCIDADES = {"fast": 0.4, "normal": 1.0, "slow": 2.0}
 
 
 def detectar_chrome_major() -> int | None:
-    """Detecta a versao principal do Chrome instalado no Windows."""
+    """Detecta a versao principal do Chrome instalado em Windows, macOS ou Linux."""
     valor_env = os.environ.get("CHROME_VERSION_MAIN")
     if valor_env and valor_env.isdigit():
         return int(valor_env)
 
+    sistema = platform.system().lower()
+
+    if sistema == "windows":
+        try:
+            import winreg
+
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(hive, r"Software\Google\Chrome\BLBeacon") as chave:
+                        versao, _ = winreg.QueryValueEx(chave, "version")
+                except OSError:
+                    continue
+
+                match = re.search(r"(\d+)\.", str(versao))
+                if match:
+                    return int(match.group(1))
+        except ImportError:
+            pass
+
+    candidatos: list[Path | str] = []
+    if sistema == "darwin":
+        candidatos.extend(
+            [
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ]
+        )
+    elif sistema == "windows":
+        candidatos.extend(
+            [
+                Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
+                Path(os.environ.get("PROGRAMFILES(X86)", ""))
+                / "Google/Chrome/Application/chrome.exe",
+                Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+            ]
+        )
+    else:
+        candidatos.extend(["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"])
+
+    for candidato in candidatos:
+        if isinstance(candidato, Path) and not candidato.exists():
+            continue
+        try:
+            saida = subprocess.check_output(
+                [str(candidato), "--version"],
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+        match = re.search(r"(\d+)\.", saida)
+        if match:
+            return int(match.group(1))
+
+    return None
+
+
+def criar_chrome_options() -> uc.ChromeOptions:
+    """Cria opcoes de Chrome mais portaveis para Windows/macOS."""
+    opcoes = uc.ChromeOptions()
+    opcoes.add_argument("--no-sandbox")
+    opcoes.add_argument("--disable-infobars")
+    opcoes.add_argument("--disable-dev-shm-usage")
+    if platform.system().lower() == "darwin":
+        chrome_mac = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        if chrome_mac.exists():
+            opcoes.binary_location = str(chrome_mac)
+    return opcoes
+
+
+def abrir_chrome(opcoes: uc.ChromeOptions) -> uc.Chrome:
+    """Abre Chrome usando o driver compativel com a versao local do navegador."""
+    versao_chrome = detectar_chrome_major()
+    if versao_chrome:
+        return uc.Chrome(options=opcoes, version_main=versao_chrome)
+    return uc.Chrome(options=opcoes)
+
+
+def _legacy_detectar_chrome_major_windows() -> int | None:
+    """Mantido apenas como referencia historica; nao usado."""
     try:
         import winreg
 
@@ -169,14 +252,8 @@ class Demo:
 
     def abrir_navegador(self, x: int, y: int) -> uc.Chrome:
         """Abre um Chrome posicionado na coordenada (x, y) da tela."""
-        opcoes = uc.ChromeOptions()
-        opcoes.add_argument("--no-sandbox")
-        opcoes.add_argument("--disable-infobars")
-        versao_chrome = detectar_chrome_major()
-        if versao_chrome:
-            navegador = uc.Chrome(options=opcoes, version_main=versao_chrome)
-        else:
-            navegador = uc.Chrome(options=opcoes)
+        opcoes = criar_chrome_options()
+        navegador = abrir_chrome(opcoes)
         navegador.set_window_position(x, y)
         navegador.set_window_size(640, 500)
         self.navegadores.append(navegador)
