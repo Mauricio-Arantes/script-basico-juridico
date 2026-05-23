@@ -1,20 +1,18 @@
 """
-Demo de Extração Jurídica — Apresentação Mestrado em Direito
-=============================================================
+Demo de extração jurídica para aula e apresentação ao vivo.
 
-Abre 5 navegadores simultaneamente, cada um buscando jurisprudência
-sobre um tema em um portal diferente. Os resultados são consolidados
-em uma planilha Excel com filtros.
+O script abre até seis navegadores, consulta fontes jurídicas públicas
+e consolida as ementas encontradas em uma planilha Excel.
 
-Fontes: STF, STJ, TJDFT, LexML, JusBrasil
+Fontes consultadas: STF, STJ, TJSP, TJDFT, LexML e JusBrasil.
 
-Uso:
-    uv run python demo.py                  # modo automático (tudo em paralelo)
-    uv run python demo.py --manual         # passo a passo com pausas
-    uv run python demo.py --speed slow     # mais lento para narrar
-    uv run python demo.py --speed turbo    # reduz pausas visuais
-    uv run python demo.py --headless       # usa headless nas fontes compativeis
-    uv run python demo.py --termo "dano moral"   # outro tema de busca
+Exemplos:
+    uv run python demo.py                         # execução padrão
+    uv run python demo.py --manual                # passo a passo com pausas
+    uv run python demo.py --speed slow            # ritmo mais lento
+    uv run python demo.py --speed turbo           # ritmo mais rápido
+    uv run python demo.py --headless              # headless nas fontes compatíveis
+    uv run python demo.py --termo "dano moral"    # outro termo de busca
 """
 
 from __future__ import annotations
@@ -49,9 +47,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment, PatternFill
 
 
-# �══════════════════════════════════════════════════════════════════
-# Configurações
-# ╚════════════════════════════════════════════════════════════════
+# Configurações gerais
 
 PASTA_RESULTADOS = Path(__file__).parent / "resultados"
 PASTA_RESULTADOS.mkdir(exist_ok=True)
@@ -93,7 +89,7 @@ class JanelaNavegador:
 
 
 def detectar_chrome_major() -> int | None:
-    """Detecta a versao principal do Chrome instalado em Windows, macOS ou Linux."""
+    """Detecta a versão principal do Chrome instalada no computador."""
     valor_env = os.environ.get("CHROME_VERSION_MAIN")
     if valor_env and valor_env.isdigit():
         return int(valor_env)
@@ -280,7 +276,64 @@ return "timeout"
         check=False,
     )
     if resultado.returncode != 0:
-        print("  Aviso: nao foi possivel posicionar a planilha. Verifique a permissao de Acessibilidade do macOS.")
+        print("  Aviso: não foi possível posicionar a planilha. Verifique a permissão de Acessibilidade do macOS.")
+
+
+def enumerar_janelas_windows() -> list[tuple[int, str]]:
+    """Lista janelas visíveis do Windows para localizar a planilha aberta."""
+    if os.name != "nt":
+        return []
+
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    janelas: list[tuple[int, str]] = []
+
+    def callback(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+
+        tamanho = user32.GetWindowTextLengthW(hwnd)
+        if tamanho == 0:
+            return True
+
+        buffer = ctypes.create_unicode_buffer(tamanho + 1)
+        user32.GetWindowTextW(hwnd, buffer, tamanho + 1)
+        titulo = buffer.value.strip()
+        if titulo:
+            janelas.append((int(hwnd), titulo))
+        return True
+
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(callback)
+    user32.EnumWindows(enum_proc, 0)
+    return janelas
+
+
+def posicionar_planilha_windows(caminho: Path, area: AreaExibicao) -> None:
+    """Move a janela da planilha para a área de tela escolhida no Windows."""
+    if os.name != "nt":
+        return
+
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    nome_arquivo = caminho.stem.lower()
+    termos = (nome_arquivo, "excel", "libreoffice", "calc")
+
+    for _ in range(20):
+        for hwnd, titulo in enumerar_janelas_windows():
+            titulo_normalizado = titulo.lower()
+            if not any(termo in titulo_normalizado for termo in termos):
+                continue
+
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.MoveWindow(hwnd, area.x, area.y, area.largura, area.altura, True)
+            return
+
+        time.sleep(0.5)
+
+    print("  Aviso: planilha aberta, mas não foi possível posicionar a janela no Windows.")
 
 
 def abrir_arquivo(
@@ -289,15 +342,15 @@ def abrir_arquivo(
     aplicativo_planilha: str = "auto",
     tela_cheia: bool = False,
 ) -> None:
-    """Abre o arquivo gerado em aplicativo externo de planilha quando possivel."""
+    """Abre a planilha gerada em um aplicativo externo, quando possível."""
     if sys.platform == "darwin":
         aplicativo = escolher_aplicativo_planilha_macos(aplicativo_planilha)
         if aplicativo:
             resultado = subprocess.run(["open", "-a", aplicativo, str(caminho)], check=False)
             if resultado.returncode != 0:
                 print(
-                    f"  Aviso: nao foi possivel abrir com {aplicativo}. "
-                    "A planilha nao foi aberta pelo aplicativo padrao para evitar preview interno."
+                    f"  Aviso: não foi possível abrir com {aplicativo}. "
+                    "A planilha não foi aberta pelo aplicativo padrão para evitar preview interno."
                 )
                 return
             if area is not None and tela_cheia:
@@ -307,10 +360,12 @@ def abrir_arquivo(
         print(
             "  Aviso: nenhum aplicativo de planilha foi localizado. "
             "Instale Numbers/Excel/LibreOffice ou use --planilha-app com o nome do aplicativo. "
-            "A planilha nao foi aberta pelo aplicativo padrao para evitar preview interno."
+            "A planilha não foi aberta pelo aplicativo padrão para evitar preview interno."
         )
     elif os.name == "nt":
-        os.startfile(caminho)
+        os.startfile(str(caminho))
+        if area is not None and tela_cheia:
+            posicionar_planilha_windows(caminho, area)
     else:
         subprocess.run(["xdg-open", str(caminho)], check=False)
 
@@ -397,9 +452,73 @@ JSON.stringify(result);
     return areas
 
 
+def detectar_areas_exibicao_windows() -> list[AreaExibicao]:
+    """Detecta monitores no Windows usando a API nativa de telas."""
+    if os.name != "nt":
+        return []
+
+    import ctypes
+    from ctypes import wintypes
+
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", wintypes.LONG),
+            ("top", wintypes.LONG),
+            ("right", wintypes.LONG),
+            ("bottom", wintypes.LONG),
+        ]
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", RECT),
+            ("rcWork", RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    user32 = ctypes.windll.user32
+    areas: list[AreaExibicao] = []
+
+    def callback(hmonitor, _, __, ___):
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
+            return True
+
+        work = info.rcWork
+        largura = int(work.right - work.left)
+        altura = int(work.bottom - work.top)
+        principal = bool(info.dwFlags & 1)
+
+        areas.append(
+            AreaExibicao(
+                nome=f"Monitor {len(areas) + 1}",
+                x=int(work.left),
+                y=int(work.top),
+                largura=largura,
+                altura=altura,
+                principal=principal,
+            )
+        )
+        return True
+
+    monitor_enum_proc = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HANDLE,
+        wintypes.HDC,
+        ctypes.POINTER(RECT),
+        wintypes.LPARAM,
+    )(callback)
+
+    user32.EnumDisplayMonitors(None, None, monitor_enum_proc, 0)
+    return areas
+
+
 def detectar_areas_exibicao() -> list[AreaExibicao]:
     if sys.platform == "darwin":
         return detectar_areas_exibicao_macos()
+    if os.name == "nt":
+        return detectar_areas_exibicao_windows()
 
     return [AreaExibicao(nome="Monitor principal", x=0, y=0, largura=1920, altura=1080, principal=True)]
 
@@ -407,8 +526,8 @@ def detectar_areas_exibicao() -> list[AreaExibicao]:
 def selecionar_area_exibicao(alvo: str) -> AreaExibicao:
     areas = detectar_areas_exibicao()
     if not areas:
-        print("  Aviso: nao foi possivel detectar monitores; usando area padrao 1920x1080.")
-        return AreaExibicao(nome="Area padrao", x=0, y=0, largura=1920, altura=1080, principal=True)
+        print("  Aviso: não foi possível detectar monitores; usando área padrão 1920x1080.")
+        return AreaExibicao(nome="Área padrão", x=0, y=0, largura=1920, altura=1080, principal=True)
 
     alvo_normalizado = alvo.strip().lower()
     if alvo_normalizado in {"principal", "primary", "main"}:
@@ -418,18 +537,18 @@ def selecionar_area_exibicao(alvo: str) -> AreaExibicao:
         secundaria = next((area for area in areas if not area.principal), None)
         if secundaria:
             return secundaria
-        print("  Aviso: monitor secundario nao encontrado; se a tela estiver espelhada, o macOS mostra apenas uma area.")
+        print("  Aviso: monitor secundário não encontrado; se a tela estiver espelhada, o macOS mostra apenas uma área.")
         return areas[0]
 
     if alvo_normalizado.isdigit():
         indice = int(alvo_normalizado) - 1
         if 0 <= indice < len(areas):
             return areas[indice]
-        print(f"  Aviso: monitor {alvo} nao encontrado; usando monitor secundario quando disponivel.")
+        print(f"  Aviso: monitor {alvo} não encontrado; usando monitor secundário quando disponível.")
         secundaria = next((area for area in areas if not area.principal), None)
         return secundaria or areas[0]
 
-    print(f"  Aviso: monitor '{alvo}' invalido; usando monitor secundario quando disponivel.")
+    print(f"  Aviso: monitor '{alvo}' inválido; usando monitor secundário quando disponível.")
     secundaria = next((area for area in areas if not area.principal), None)
     return secundaria or areas[0]
 
@@ -489,7 +608,7 @@ def criar_navegador_chrome_macos_devtools(
     janela: JanelaNavegador | None = None,
     headless: bool = False,
 ) -> webdriver.Chrome:
-    """Abre Chrome visivel como processo normal e conecta Selenium via DevTools."""
+    """Abre o Chrome como processo normal e conecta o Selenium via DevTools."""
     chrome_mac = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     if not chrome_mac.exists():
         raise FileNotFoundError(str(chrome_mac))
@@ -534,7 +653,7 @@ def criar_navegador_chrome_macos_devtools(
                 return navegador
             except WebDriverException:
                 time.sleep(0.5)
-        raise TimeoutError("Chrome DevTools nao ficou pronto em 20s.")
+        raise TimeoutError("Chrome DevTools não ficou pronto em 20s.")
     except Exception:
         processo.terminate()
         try:
@@ -549,7 +668,7 @@ def criar_navegador_chrome(
     janela: JanelaNavegador | None = None,
     headless: bool = False,
 ) -> webdriver.Chrome:
-    """Cria Chrome via undetected-chromedriver e recorre ao Selenium padrao se necessario."""
+    """Cria o Chrome pela estratégia compatível com o sistema operacional."""
     versao_chrome = detectar_chrome_major()
 
     if sys.platform == "darwin" and os.environ.get("USAR_UNDETECTED_CHROMEDRIVER") != "1":
@@ -593,9 +712,7 @@ def criar_navegador_chrome(
     return navegador
 
 
-# ╚════════════════════════════════════════════════════════════════
-# Modelo de dados — cada linha do Excel
-# ╚════════════════════════════════════════════════════════════════
+# Modelo de dados: cada instância vira uma linha na planilha
 
 @dataclass
 class Ementa:
@@ -613,18 +730,16 @@ class Ementa:
     extraido_em: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
 
-# ╚════════════════════════════════════════════════════════════════
 # Funções auxiliares
-# ╚════════════════════════════════════════════════════════════════
 
 def limpar_texto(texto: str) -> str:
-    """Remove nomes de ícones e espaços extras do texto."""
+    """Remove nomes de ícones e normaliza espaços repetidos."""
     texto = LIXO_ICONES.sub("", texto)
     return re.sub(r"\s{2,}", " ", texto).strip()
 
 
 def extrair(padrao, texto) -> str:
-    """Busca um padrão regex no texto e retorna o grupo 1, ou string vazia."""
+    """Busca um padrão regex no texto e retorna o primeiro grupo encontrado."""
     match = re.search(padrao, texto, re.IGNORECASE)
     if match:
         return match.group(1).strip().rstrip(".")
@@ -632,7 +747,7 @@ def extrair(padrao, texto) -> str:
 
 
 def primeira_data(texto: str) -> str:
-    """Retorna a primeira data dd/mm/aaaa encontrada no texto."""
+    """Retorna a primeira data no formato dd/mm/aaaa encontrada no texto."""
     match = DATA_BR.search(texto)
     return match.group(0) if match else ""
 
@@ -658,9 +773,7 @@ def pagina_indica_captcha(navegador: webdriver.Chrome) -> bool:
     return any(termo in amostra for termo in termos)
 
 
-# ╚════════════════════════════════════════════════════════════════
 # Classe principal
-# ╚════════════════════════════════════════════════════════════════
 
 class Demo:
     def __init__(
@@ -683,13 +796,13 @@ class Demo:
         self.lock = threading.Lock()
         self.navegadores: list[webdriver.Chrome] = []
 
-    # ── Gerenciamento de navegadores ──────────────────────────────
+    # Gerenciamento de navegadores
 
     def fonte_roda_headless(self, nome: str) -> bool:
         return self.headless and nome not in FONTES_VISIVEIS_NO_HEADLESS
 
     def abrir_navegador(self, janela: JanelaNavegador, headless: bool | None = None) -> webdriver.Chrome:
-        """Abre um Chrome posicionado e redimensionado na area calculada."""
+        """Abre um Chrome já posicionado na área de tela calculada."""
         navegador = criar_navegador_chrome(janela, headless=self.headless if headless is None else headless)
         aplicar_retangulo_janela(navegador, janela)
         self.navegadores.append(navegador)
@@ -724,10 +837,10 @@ class Demo:
         print(f"  [{nome}] Tempo limite de {TIMEOUT_FONTE_SEGUNDOS}s atingido; seguindo sem travar a demo.")
         self.encerrar_navegador(navegador)
 
-    # ── Interação ─────────────────────────────────────────────────
+    # Interação durante a apresentação
 
     def digitar(self, elemento, texto: str):
-        """Digita caractere por caractere (efeito visual para a apresentação)."""
+        """Digita caractere por caractere para deixar a busca visível na apresentação."""
         if self.headless:
             elemento.send_keys(texto)
             return
@@ -736,7 +849,7 @@ class Demo:
             time.sleep(0.03 * self.ritmo)
 
     def aguardar(self, multiplicador=1.0):
-        """Pausa proporcional à velocidade escolhida."""
+        """Aplica uma pausa proporcional à velocidade escolhida."""
         time.sleep(self.ritmo * multiplicador)
 
     def pausa_visual(self, segundos: float) -> None:
@@ -751,26 +864,26 @@ class Demo:
         time.sleep(segundos)
 
     def pausar(self, mensagem: str):
-        """No modo manual, espera o apresentador pressionar Enter."""
+        """No modo manual, espera o apresentador confirmar a próxima etapa."""
         if self.manual:
             input(f"\n>>> {mensagem} [Enter]")
 
     def salvar_resultados(self, novos: list[Ementa]):
-        """Adiciona ementas à lista de resultados (thread-safe)."""
+        """Adiciona ementas à lista compartilhada de resultados."""
         with self.lock:
             self.resultados.extend(novos)
             for ementa in novos:
                 processo = ementa.processo or "–"
                 print(f"  [{ementa.fonte}] {processo} | {ementa.ementa[:55]}...")
 
-    # ══════════════════════════════════════════════════════════════
-    # Extratores — um por fonte
-    # ══════════════════════════════════════════════════════════════
+    # Extratores: um método para cada fonte consultada
 
     def extrair_stf(self, navegador: uc.Chrome):
         """
-        STF — Portal de Jurisprudência (Angular)
-        URL direta com parâmetros de busca. Resultados renderizados em JS.
+        Consulta o portal de jurisprudência do STF.
+
+        A busca usa uma URL com parâmetros e os resultados são renderizados
+        pelo JavaScript da página.
         """
         print("\n[STF] Buscando...")
         termo_url = quote_plus(self.termo)
@@ -785,15 +898,15 @@ class Demo:
         resultados = []
         try:
             WebDriverWait(navegador, 25).until(lambda d: len(d.page_source) > 10000)
-            time.sleep(4)  # tempo extra para o Angular renderizar
+            time.sleep(4)  # tempo extra para a página terminar de renderizar
 
             html = BeautifulSoup(navegador.page_source, "lxml")
             texto_pagina = limpar_texto(html.get_text("\n"))
 
-            # O STF renderiza cada acórdão começando com "RE 123456" ou "ADI 9999"
+            # O STF renderiza cada acórdão começando com sigla e número.
             blocos = re.split(r"(?=\b(?:RE|ARE|ADI|ADPF|HC|MS|AG|MI|RCL)\s+\d)", texto_pagina)
 
-            for bloco in blocos[1:9]:  # pular o primeiro (antes do 1º resultado)
+            for bloco in blocos[1:9]:  # ignora o texto anterior ao primeiro resultado
                 if len(bloco) < 60:
                     continue
 
@@ -805,7 +918,7 @@ class Demo:
                     or extrair(r"Redator[^\n]*Min\.?\s+([^\n,.]+)", bloco)
                 )
 
-                # Identificar o órgão julgador pelo texto
+                # Identifica o órgão julgador a partir de expressões comuns no resultado.
                 if any(x in bloco for x in ("Tribunal Pleno", "Plenário", "(TP)")):
                     orgao = "Tribunal Pleno"
                 elif "Primeira Turma" in bloco or "1ª Turma" in bloco:
@@ -815,7 +928,7 @@ class Demo:
                 else:
                     orgao = ""
 
-                # Data: tentar dd/mm/aaaa, senão pegar o ano entre parênteses
+                # Primeiro tenta uma data completa; se não houver, usa o ano entre parênteses.
                 data = primeira_data(bloco)
                 if not data:
                     ano = extrair(r"\((\d{4})\)", bloco)
@@ -840,9 +953,10 @@ class Demo:
 
     def extrair_stj(self, navegador: uc.Chrome):
         """
-        STJ — Sistema SCON
-        Navega até a busca, digita o termo e submete.
-        Resultados em HTML estruturado com classes .itemlistadocumentos.
+        Consulta o sistema SCON do STJ.
+
+        O método abre a página de busca, digita o termo e lê os blocos de
+        resultado retornados no HTML.
         """
         print("\n[STJ] Buscando...")
         navegador.get("https://scon.stj.jus.br/SCON/")
@@ -856,9 +970,9 @@ class Demo:
                 )
             except TimeoutException:
                 if pagina_indica_captcha(navegador):
-                    print("[STJ] Captcha ou desafio anti-bot nao resolvido dentro do tempo limite; seguindo sem travar.")
+                    print("[STJ] Captcha ou desafio anti-bot não resolvido dentro do tempo limite; seguindo sem travar.")
                 else:
-                    print(f"[STJ] Campo de busca nao carregou em {TIMEOUT_FONTE_SEGUNDOS}s; seguindo sem travar.")
+                    print(f"[STJ] Campo de busca não carregou em {TIMEOUT_FONTE_SEGUNDOS}s; seguindo sem travar.")
                 return
 
             campo_busca.clear()
@@ -879,7 +993,7 @@ class Demo:
                     if len(colunas) < 3:
                         continue
 
-                    # Coluna de metadados (processo, ministro, datas)
+                    # Coluna de metadados: processo, ministro e datas.
                     processo = ""
                     classe = ""
                     relator = ""
@@ -899,14 +1013,14 @@ class Demo:
                         elif texto.startswith("DJe") or texto.startswith("DJEN"):
                             data_publicacao = primeira_data(texto)
 
-                    # Coluna da ementa
+                    # Coluna que contém ementa ou resumo.
                     indicador_el = colunas[2].select_one("[class*='indica']")
                     indicador = indicador_el.get_text(strip=True) if indicador_el else ""
 
                     ementa_el = colunas[2].select_one(".clsEmentaCompleta") or colunas[2].select_one(".clsResumoEmenta")
                     ementa = (ementa_el.get_text(" ", strip=True) if ementa_el else colunas[2].get_text(" ", strip=True))[:1200]
 
-                    # Link para o documento completo
+                    # Link para o documento completo, quando disponível.
                     link_el = item.select_one("a[href*='doc.jsp']")
                     link = f"https://scon.stj.jus.br{link_el['href']}" if link_el and link_el.get("href") else navegador.current_url
 
@@ -933,9 +1047,10 @@ class Demo:
 
     def extrair_tjdft(self, navegador: uc.Chrome):
         """
-        TJDFT — JurisDF (sistema Angular novo)
-        Digita o termo no campo de busca. Resultados em blocos com separadores
-        de texto: Processo, Relator, Turma, Data, Ementa.
+        Consulta o JurisDF, sistema de jurisprudência do TJDFT.
+
+        A página renderiza os resultados em blocos de texto. O método separa
+        processo, relator, turma, datas e ementa.
         """
         print("\n[TJDFT] Buscando...")
         navegador.get("https://jurisdf.tjdft.jus.br/")
@@ -955,7 +1070,7 @@ class Demo:
             html = BeautifulSoup(navegador.page_source, "lxml")
             processos_vistos = set()
 
-            # Encontrar divs que contenham número de processo CNJ
+            # Procura blocos que contenham número de processo no padrão CNJ.
             for div in html.select("div"):
                 texto_bruto = div.get_text("|||", strip=True)
                 if not PROCESSO_CNJ.search(texto_bruto):
@@ -967,7 +1082,7 @@ class Demo:
                 if len(partes) < 8:
                     continue
 
-                # Extrair campos estruturados das partes
+                # Extrai os campos estruturados a partir das partes do bloco.
                 processo = ""
                 relator = ""
                 turma = ""
@@ -991,7 +1106,7 @@ class Demo:
                     elif len(parte) > 60 and not LIXO_ICONES.search(parte):
                         partes_ementa.append(parte)
 
-                # Pular duplicatas
+                # Evita repetir o mesmo processo dentro da mesma fonte.
                 if not processo or processo in processos_vistos:
                     continue
                 processos_vistos.add(processo)
@@ -1014,16 +1129,17 @@ class Demo:
 
     def extrair_lexml(self, navegador: uc.Chrome):
         """
-        LexML — Repositório do Senado Federal
-        URL direta com parâmetros. Resultados em divs .docHit com labels
-        estruturados: Autoridade, Título, Data, Ementa, Assuntos.
+        Consulta o LexML, repositório mantido pelo Senado Federal.
+
+        A busca usa uma URL direta. Os resultados aparecem em blocos com
+        labels como Autoridade, Título, Data, Ementa e Assuntos.
         """
         print("\n[LexML] Buscando...")
         termo_url = quote_plus(self.termo)
         navegador.get(f"https://www.lexml.gov.br/busca/search?keyword={termo_url}&f1-tipoDocumento=Jurisprud%C3%AAncia")
         self.pausa_visual(6)
 
-        # Mapa para abreviar nomes de tribunais
+        # Mapa simples para abreviar nomes de tribunais frequentes.
         ABREVIACAO_TRIBUNAL = {
             "Distrito Federal": "TJDFT", "São Paulo": "TJSP",
             "Minas": "TJMG", "Superior Tribunal": "STJ", "Supremo": "STF",
@@ -1037,7 +1153,7 @@ class Demo:
             for item in html.select(".docHit")[:10]:
                 partes = [p.strip() for p in item.get_text("|||", strip=True).split("|||") if p.strip()]
 
-                # Percorrer labels e valores
+                # Percorre pares de label e valor dentro do bloco de resultado.
                 tribunal = ""
                 orgao = ""
                 titulo = ""
@@ -1053,16 +1169,16 @@ class Demo:
                     if p == "Autoridade" and i + 1 < len(partes):
                         i += 1
                         autoridade = partes[i]
-                        # Separar tribunal e órgão: "Tribunal de Justiça... . 4ª Turma Cível"
+                        # Separa tribunal e órgão julgador quando vêm no mesmo texto.
                         parte_tribunal, _, parte_orgao = autoridade.rpartition(".")
                         orgao = parte_orgao.strip()
-                        # Abreviar o nome do tribunal
+                        # Abrevia o nome do tribunal para facilitar a leitura da planilha.
                         nome_completo = parte_tribunal or autoridade
                         tribunal = next(
                             (sigla for chave, sigla in ABREVIACAO_TRIBUNAL.items() if chave in nome_completo),
                             nome_completo[:12]
                         )
-                        # TRF com número
+                        # Preserva o número quando a autoridade for um TRF.
                         if "Regional Federal" in nome_completo:
                             num = re.search(r"(\d)", nome_completo)
                             tribunal = f"TRF{num.group(1)}" if num else "TRF"
@@ -1085,14 +1201,14 @@ class Demo:
 
                     elif p in ("Localidade", "Adicionar", "mais", "menos [x]", "...", "Ementa"):
                         if p == "Localidade":
-                            i += 1  # pular o valor da localidade
+                            i += 1  # ignora o valor da localidade
 
                     elif len(p) > 30 and p != titulo:
                         partes_ementa.append(p)
 
                     i += 1
 
-                # Extrair processo do título
+                # Usa o título como fallback quando o número do processo não aparece separado.
                 match_proc = re.search(r"Processo\s*n[ºo]?\s*(\S+)", titulo)
                 processo = match_proc.group(1) if match_proc else titulo
 
@@ -1115,9 +1231,10 @@ class Demo:
 
     def extrair_jusbrasil(self, navegador: uc.Chrome):
         """
-        JusBrasil — Agregador privado
-        URL direta de busca. Cloudflare bypassado pelo undetected-chromedriver.
-        Dados limitados (processo mascarado), mas traz tribunal e classe.
+        Consulta o JusBrasil, agregador privado de jurisprudência.
+
+        A busca usa uma URL direta. A página pode exibir desafios anti-bot,
+        por isso esta fonte permanece visível mesmo quando `--headless` é usado.
         """
         print("\n[JusBrasil] Buscando...")
         termo_url = quote_plus(self.termo)
@@ -1133,7 +1250,7 @@ class Demo:
 
             html = BeautifulSoup(navegador.page_source, "lxml")
 
-            # Tentar vários seletores (JusBrasil muda o layout frequentemente)
+            # Tenta seletores alternativos, pois o layout do JusBrasil muda com frequência.
             cards = html.select("[data-testid*='result'], article, [class*='SearchResult'], [class*='ResultItem']")
             if not cards:
                 cards = [el for el in html.select("[class*='card'],[class*='result']")
@@ -1173,19 +1290,21 @@ class Demo:
 
     def extrair_tjsp_eproc(self, navegador: uc.Chrome):
         """
-        TJSP — eproc (novo sistema, substituindo e-SAJ)
-        Navega visualmente no browser E faz extração via HTTP direto (sem depender do JS).
-        O eproc aceita POST sem sessão/cookie — funciona como API.
+        Consulta a jurisprudência do TJSP no eproc.
+
+        O navegador mostra a página para fins de apresentação, enquanto a
+        extração usa uma requisição HTTP direta para evitar depender do
+        JavaScript da interface.
         """
         print("\n[TJSP eproc] Buscando...")
         import urllib.request
         import urllib.parse
 
-        # Navegar no browser para efeito visual
+        # Abre a página no navegador para manter a demo visual.
         navegador.get("https://eproc1g.tjsp.jus.br/eproc/externo_controlador.php?acao=jurisprudencia@jurisprudencia/pesquisar")
         self.pausa_visual(3)
 
-        # Extrair via HTTP direto (mais confiável que depender do JS do browser)
+        # Faz a coleta via HTTP direto, mais estável que depender do JS da página.
         resultados = []
         try:
             url = "https://eproc1g.tjsp.jus.br/eproc/externo_controlador.php?acao=jurisprudencia@jurisprudencia/listar_resultados"
@@ -1209,15 +1328,14 @@ class Demo:
             html_bytes = resp.read()
             html_text = html_bytes.decode("latin-1")
 
-            # Atualizar o browser para mostrar os resultados
+            # Retorna o navegador à tela de pesquisa após a requisição direta.
             navegador.get(url.replace("listar_resultados", "pesquisar"))
             self.pausa_visual(2)
 
             soup = BeautifulSoup(html_text, "lxml")
             processos_vistos = set()
 
-            # Encontrar blocos de resultado — cada ementa está em divs com texto substancial
-            # O eproc estrutura: número do processo, relator, órgão, data, ementa
+            # Cada resultado fica em um bloco com processo, relator, órgão, data e ementa.
             divs = soup.select("div")
             for div in divs:
                 text = div.get_text("|||", strip=True)
@@ -1274,13 +1392,12 @@ class Demo:
         except Exception as e:
             print(f"[TJSP eproc] Erro: {e}")
 
-    # ══════════════════════════════════════════════════════════════
     # Pós-processamento: fusão de duplicatas entre fontes
-    # ══════════════════════════════════════════════════════════════
 
     def _consolidar(self) -> list[dict]:
         """
         Funde ementas que aparecem em mais de uma fonte (mesmo processo).
+
         O resultado enriquecido agrega dados de todas as fontes:
         - campos vazios são preenchidos pela outra fonte
         - fontes e links são concatenados
@@ -1288,11 +1405,11 @@ class Demo:
         agrupado: dict[str, dict] = {}
 
         for r in self.resultados:
-            # Chave de deduplicação: processo normalizado (sem espaços/pontos extras)
+            # Chave de deduplicação: processo normalizado, sem espaços ou pontos extras.
             chave = re.sub(r"[\s.]+", "", r.processo).lower() if r.processo else None
 
             if not chave or chave not in agrupado:
-                # Primeira vez que aparece — ou sem processo (não deduplicável)
+                # Primeiro registro deste processo, ou registro sem processo deduplicável.
                 id_unico = chave or f"_sem_proc_{id(r)}"
                 agrupado[id_unico] = {
                     "fontes": [r.fonte],
@@ -1308,30 +1425,30 @@ class Demo:
                     "links": [r.link],
                 }
             else:
-                # Já existe — enriquecer com dados da outra fonte
+                # Processo já visto: complementa os campos com dados da nova fonte.
                 existente = agrupado[chave]
                 existente["fontes"].append(r.fonte)
                 existente["links"].append(r.link)
-                # Preencher campos vazios com dados da nova fonte
+                # Preenche campos vazios com dados da nova fonte.
                 for campo in ("tribunal", "classe", "relator", "orgao_julgador",
                               "data_julgamento", "data_publicacao", "assuntos"):
                     if not existente[campo] and getattr(r, campo):
                         existente[campo] = getattr(r, campo)
-                # Ementa: manter a mais longa
+                # Mantém a ementa mais longa como versão mais informativa.
                 if len(r.ementa) > len(existente["ementa"]):
                     existente["ementa"] = r.ementa
 
         return list(agrupado.values())
 
     def _citacao_abnt(self, item: dict) -> str:
-        """Gera referência no formato ABNT para jurisprudência."""
+        """Monta uma referência básica em formato inspirado na ABNT."""
         tribunal = item["tribunal"] or "Brasil"
         classe = item["classe"] or ""
         processo = item["processo"] or ""
         relator = item["relator"]
         data = item["data_julgamento"] or item["data_publicacao"] or ""
 
-        # Formato: BRASIL. Tribunal. Classe Processo. Relator: Nome. Data.
+        # Formato base: BRASIL. Tribunal. Classe Processo. Relator. Data.
         partes = ["BRASIL"]
         if tribunal:
             partes.append(tribunal)
@@ -1344,18 +1461,16 @@ class Demo:
 
         return ". ".join(partes) + "."
 
-    # ══════════════════════════════════════════════════════════════
     # Geração do Excel
-    # ══════════════════════════════════════════════════════════════
 
     def gerar_excel(self) -> Path:
-        """Cria planilha com 3 abas: Dados, Estatísticas e Metodologia."""
+        """Cria a planilha final com abas de jurisprudência e estatísticas."""
         from openpyxl.utils import get_column_letter
 
         itens = self._consolidar()
         planilha = Workbook()
 
-        # ── Aba 1: Dados ──────────────────────────────────────────
+        # Aba 1: registros de jurisprudência
         aba = planilha.active
         aba.title = "Jurisprudência"
 
@@ -1376,7 +1491,7 @@ class Demo:
 
         for linha, item in enumerate(itens, 2):
             fontes_str = " + ".join(sorted(set(item["fontes"])))
-            links_str = "\n".join(dict.fromkeys(item["links"]))  # preservar ordem, sem duplicatas
+            links_str = "\n".join(dict.fromkeys(item["links"]))  # preserva ordem, sem duplicatas
             citacao = self._citacao_abnt(item)
 
             valores = [
@@ -1388,7 +1503,7 @@ class Demo:
             ]
             for col, valor in enumerate(valores, 1):
                 celula = aba.cell(linha, col, valor.strip() if valor else "")
-                # Hyperlink no primeiro link
+                # Aplica hyperlink usando o primeiro link disponível.
                 if col == 12 and item["links"] and item["links"][0].startswith("http"):
                     celula.hyperlink = item["links"][0]
                     celula.font = Font(color="0563C1", underline="single")
@@ -1403,7 +1518,7 @@ class Demo:
 
         aba.auto_filter.ref = f"A1:L{len(itens) + 1}"
 
-        # ── Aba 2: Estatísticas ───────────────────────────────────
+        # Aba 2: estatísticas da coleta
         stats = planilha.create_sheet("Estatísticas")
         stats.column_dimensions["A"].width = 25
         stats.column_dimensions["B"].width = 15
@@ -1418,7 +1533,7 @@ class Demo:
             ("POR TRIBUNAL", "Qtd"),
         ]
 
-        # Contagem por tribunal
+        # Contagem por tribunal.
         tribunais: dict[str, int] = {}
         for item in itens:
             t = item["tribunal"] or "(não identificado)"
@@ -1451,23 +1566,21 @@ class Demo:
                 stats.cell(linha, 2).font = Font(bold=True)
 
 
-        # ── Salvar ────────────────────────────────────────────────
+        # Salva o arquivo com termo e data no nome.
         slug = re.sub(r"[^a-z0-9]+", "_", self.termo.lower()).strip("_")
         caminho = PASTA_RESULTADOS / f"ementas_{slug}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
         planilha.save(caminho)
         return caminho
 
-    # ══════════════════════════════════════════════════════════════
     # Orquestração da demo
-    # ══════════════════════════════════════════════════════════════
 
     def executar(self):
         print("=" * 60)
         print(f'  DEMO: Extração Jurídica — "{self.termo}"')
         print("  Fontes: STF · STJ · TJSP · TJDFT · LexML · JusBrasil")
         if self.headless:
-            print("  Modo: headless nas fontes compativeis")
-            print("  STJ e JusBrasil permanecem visiveis para preservar captcha/desafios anti-bot.")
+            print("  Modo: headless nas fontes compatíveis")
+            print("  STJ e JusBrasil permanecem visíveis para preservar captcha/desafios anti-bot.")
         print("=" * 60)
 
         self.pausar("Abrir os 6 navegadores?")
@@ -1478,7 +1591,7 @@ class Demo:
             f"({area.largura}x{area.altura} em x={area.x}, y={area.y})"
         )
 
-        # Grade 3x2 ocupando a area disponivel do monitor alvo.
+        # Grade 3x2 ocupando a área disponível do monitor alvo.
         janelas_calculadas = calcular_janelas(area)
         fontes_base = [
             ("STF", self.extrair_stf),
@@ -1502,7 +1615,7 @@ class Demo:
         ]
 
         if self.manual:
-            # Modo manual: uma fonte por vez, Excel atualizado a cada passo
+            # Modo manual: uma fonte por vez, com Excel atualizado a cada etapa.
             self.pausar("Iniciar buscas?")
             for nome, funcao, navegador in fontes:
                 self.pausar(f"Buscar em {nome}?")
@@ -1514,7 +1627,7 @@ class Demo:
                     print(f"  Excel atualizado: {caminho.name}")
                     abrir_arquivo(caminho, area=area, aplicativo_planilha=self.planilha_app, tela_cheia=True)
         else:
-            # Modo automático: todas em paralelo
+            # Modo automático: todas as fontes rodam em paralelo.
             print("\n  Buscando em paralelo...")
             threads = []
             for nome, funcao, navegador in fontes:
@@ -1524,7 +1637,7 @@ class Demo:
             for nome, thread, navegador in threads:
                 self.aguardar_fonte(nome, thread, navegador)
 
-        # Resumo final
+        # Resumo final da coleta.
         print(f"\n{'=' * 60}")
         print(f"  {len(self.resultados)} ementas de {len(set(r.fonte for r in self.resultados))} fontes")
         for fonte in sorted(set(r.fonte for r in self.resultados)):
@@ -1532,7 +1645,7 @@ class Demo:
             print(f"    {fonte}: {total}")
         print("=" * 60)
 
-        # Excel final
+        # Geração e abertura do Excel final.
         self.pausar("Gerar Excel final?")
         caminho = None
         if self.resultados:
@@ -1540,7 +1653,7 @@ class Demo:
             print(f"\n  Arquivo: {caminho}")
             abrir_arquivo(caminho, area=area, aplicativo_planilha=self.planilha_app, tela_cheia=True)
 
-        # Encerramento
+        # Encerramento dos navegadores.
         self.pausar("Fechar navegadores?")
         if not self.manual:
             self.pausa_operacional_curta(5)
@@ -1550,27 +1663,25 @@ class Demo:
         return caminho
 
 
-# ══════════════════════════════════════════════════════════════════
 # Ponto de entrada
-# ══════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
-    # Evitar spam de OSError no Windows ao fechar Chrome
+    # Evita mensagens repetidas de OSError no Windows ao fechar o Chrome.
     uc.Chrome.__del__ = lambda self: None
 
-    parser = argparse.ArgumentParser(description="Demo de extração jurídica ao vivo")
+    parser = argparse.ArgumentParser(description="Demo didática de extração jurídica ao vivo")
     parser.add_argument("--speed", choices=["turbo", "fast", "normal", "slow"], default="normal",
-                        help="Velocidade da demo")
+                        help="Velocidade visual da demo")
     parser.add_argument("--headless", action="store_true",
-                        help="Usa navegador sem janela nas fontes compativeis; STJ/JusBrasil ficam visiveis")
+                        help="Usa navegador sem janela nas fontes compatíveis; STJ/JusBrasil ficam visíveis")
     parser.add_argument("--manual", action="store_true",
-                        help="Modo passo a passo com pausas")
+                        help="Modo passo a passo, com pausas para apresentação")
     parser.add_argument("--termo", default="medicamento de alto custo",
-                        help="Termo de busca jurídica")
+                        help="Termo usado nas buscas jurídicas")
     parser.add_argument("--monitor", default="secundario",
-                        help="Monitor para abrir as 6 telas: secundario, principal ou numero do monitor (1, 2, ...)")
+                        help="Monitor para abrir as 6 telas: secundário, principal ou número do monitor (1, 2, ...)")
     parser.add_argument("--planilha-app", default="auto",
-                        help='Aplicativo externo para abrir o XLSX; no macOS, auto prefere Numbers quando instalado')
+                        help="Aplicativo externo para abrir o XLSX; no macOS, auto prefere Numbers quando instalado")
     args = parser.parse_args()
 
     Demo(
