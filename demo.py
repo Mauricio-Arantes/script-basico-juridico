@@ -88,630 +88,6 @@ class JanelaNavegador:
     altura: int
 
 
-def detectar_chrome_major() -> int | None:
-    """Detecta a versão principal do Chrome instalada no computador."""
-    valor_env = os.environ.get("CHROME_VERSION_MAIN")
-    if valor_env and valor_env.isdigit():
-        return int(valor_env)
-
-    sistema = platform.system().lower()
-
-    if sistema == "windows":
-        try:
-            import winreg
-
-            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-                try:
-                    with winreg.OpenKey(hive, r"Software\Google\Chrome\BLBeacon") as chave:
-                        versao, _ = winreg.QueryValueEx(chave, "version")
-                except OSError:
-                    continue
-
-                match = re.search(r"(\d+)\.", str(versao))
-                if match:
-                    return int(match.group(1))
-        except ImportError:
-            pass
-
-    candidatos: list[Path | str] = []
-    if sistema == "darwin":
-        candidatos.extend(
-            [
-                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-                Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            ]
-        )
-    elif sistema == "windows":
-        candidatos.extend(
-            [
-                Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
-                Path(os.environ.get("PROGRAMFILES(X86)", ""))
-                / "Google/Chrome/Application/chrome.exe",
-                Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
-            ]
-        )
-    else:
-        candidatos.extend(["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"])
-
-    for candidato in candidatos:
-        if isinstance(candidato, Path) and not candidato.exists():
-            continue
-        try:
-            saida = subprocess.check_output(
-                [str(candidato), "--version"],
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-
-        match = re.search(r"(\d+)\.", saida)
-        if match:
-            return int(match.group(1))
-
-    return None
-
-
-def criar_chrome_options() -> uc.ChromeOptions:
-    """Cria opcoes de Chrome mais portaveis para Windows/macOS."""
-    opcoes = uc.ChromeOptions()
-    opcoes.add_argument("--no-sandbox")
-    opcoes.add_argument("--disable-infobars")
-    opcoes.add_argument("--disable-dev-shm-usage")
-    if platform.system().lower() == "darwin":
-        chrome_mac = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-        if chrome_mac.exists():
-            opcoes.binary_location = str(chrome_mac)
-    return opcoes
-
-
-def abrir_chrome(opcoes: uc.ChromeOptions) -> uc.Chrome:
-    """Abre Chrome usando o driver compativel com a versao local do navegador."""
-    versao_chrome = detectar_chrome_major()
-    if versao_chrome:
-        return uc.Chrome(options=opcoes, version_main=versao_chrome)
-    return uc.Chrome(options=opcoes)
-
-
-def _legacy_detectar_chrome_major_windows() -> int | None:
-    """Mantido apenas como referencia historica; nao usado."""
-    try:
-        import winreg
-
-        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-            try:
-                with winreg.OpenKey(hive, r"Software\Google\Chrome\BLBeacon") as chave:
-                    versao, _ = winreg.QueryValueEx(chave, "version")
-            except OSError:
-                continue
-
-            match = re.search(r"(\d+)\.", str(versao))
-            if match:
-                return int(match.group(1))
-    except ImportError:
-        pass
-
-    candidatos = [
-        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        Path("/usr/bin/google-chrome"),
-        Path("/usr/local/bin/google-chrome"),
-        Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
-        Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Google/Chrome/Application/chrome.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
-    ]
-
-    for caminho in candidatos:
-        if not caminho.exists():
-            continue
-        try:
-            saida = subprocess.check_output(
-                [str(caminho), "--version"],
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError):
-            continue
-
-        match = re.search(r"(\d+)\.", saida)
-        if match:
-            return int(match.group(1))
-
-    return None
-
-
-def literal_applescript(texto: str) -> str:
-    texto_escapado = texto.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{texto_escapado}"'
-
-
-def aplicativo_macos_existe(nome: str) -> bool:
-    return subprocess.run(
-        ["osascript", "-e", f"id of application {literal_applescript(nome)}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    ).returncode == 0
-
-
-def escolher_aplicativo_planilha_macos(preferencia: str) -> str | None:
-    preferencia = preferencia.strip()
-    if preferencia and preferencia.lower() not in {"auto", "padrao", "default"}:
-        return preferencia
-
-    for aplicativo in APLICATIVOS_PLANILHA_MACOS:
-        if aplicativo_macos_existe(aplicativo):
-            return aplicativo
-
-    return None
-
-
-def posicionar_aplicativo_macos(aplicativo: str, area: AreaExibicao) -> None:
-    script = f"""
-tell application {literal_applescript(aplicativo)} to activate
-delay 0.5
-tell application "System Events"
-    repeat 20 times
-        if exists process {literal_applescript(aplicativo)} then
-            tell process {literal_applescript(aplicativo)}
-                set frontmost to true
-                if (count of windows) > 0 then
-                    set position of front window to {{{area.x}, {area.y}}}
-                    set size of front window to {{{area.largura}, {area.altura}}}
-                    return "ok"
-                end if
-            end tell
-        end if
-        delay 0.5
-    end repeat
-end tell
-return "timeout"
-"""
-    resultado = subprocess.run(
-        ["osascript", "-e", script],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        check=False,
-    )
-    if resultado.returncode != 0:
-        print("  Aviso: não foi possível posicionar a planilha. Verifique a permissão de Acessibilidade do macOS.")
-
-
-def enumerar_janelas_windows() -> list[tuple[int, str]]:
-    """Lista janelas visíveis do Windows para localizar a planilha aberta."""
-    if os.name != "nt":
-        return []
-
-    import ctypes
-    from ctypes import wintypes
-
-    user32 = ctypes.windll.user32
-    janelas: list[tuple[int, str]] = []
-
-    def callback(hwnd, _):
-        if not user32.IsWindowVisible(hwnd):
-            return True
-
-        tamanho = user32.GetWindowTextLengthW(hwnd)
-        if tamanho == 0:
-            return True
-
-        buffer = ctypes.create_unicode_buffer(tamanho + 1)
-        user32.GetWindowTextW(hwnd, buffer, tamanho + 1)
-        titulo = buffer.value.strip()
-        if titulo:
-            janelas.append((int(hwnd), titulo))
-        return True
-
-    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(callback)
-    user32.EnumWindows(enum_proc, 0)
-    return janelas
-
-
-def posicionar_planilha_windows(caminho: Path, area: AreaExibicao) -> None:
-    """Move a janela da planilha para a área de tela escolhida no Windows."""
-    if os.name != "nt":
-        return
-
-    import ctypes
-
-    user32 = ctypes.windll.user32
-    nome_arquivo = caminho.stem.lower()
-    termos = (nome_arquivo, "excel", "libreoffice", "calc")
-
-    for _ in range(20):
-        for hwnd, titulo in enumerar_janelas_windows():
-            titulo_normalizado = titulo.lower()
-            if not any(termo in titulo_normalizado for termo in termos):
-                continue
-
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.MoveWindow(hwnd, area.x, area.y, area.largura, area.altura, True)
-            return
-
-        time.sleep(0.5)
-
-    print("  Aviso: planilha aberta, mas não foi possível posicionar a janela no Windows.")
-
-
-def abrir_arquivo(
-    caminho: Path,
-    area: AreaExibicao | None = None,
-    aplicativo_planilha: str = "auto",
-    tela_cheia: bool = False,
-) -> None:
-    """Abre a planilha gerada em um aplicativo externo, quando possível."""
-    if sys.platform == "darwin":
-        aplicativo = escolher_aplicativo_planilha_macos(aplicativo_planilha)
-        if aplicativo:
-            resultado = subprocess.run(["open", "-a", aplicativo, str(caminho)], check=False)
-            if resultado.returncode != 0:
-                print(
-                    f"  Aviso: não foi possível abrir com {aplicativo}. "
-                    "A planilha não foi aberta pelo aplicativo padrão para evitar preview interno."
-                )
-                return
-            if area is not None and tela_cheia:
-                posicionar_aplicativo_macos(aplicativo, area)
-            return
-
-        print(
-            "  Aviso: nenhum aplicativo de planilha foi localizado. "
-            "Instale Numbers/Excel/LibreOffice ou use --planilha-app com o nome do aplicativo. "
-            "A planilha não foi aberta pelo aplicativo padrão para evitar preview interno."
-        )
-    elif os.name == "nt":
-        os.startfile(str(caminho))
-        if area is not None and tela_cheia:
-            posicionar_planilha_windows(caminho, area)
-    else:
-        subprocess.run(["xdg-open", str(caminho)], check=False)
-
-
-def porta_livre_local() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def detectar_areas_exibicao_macos() -> list[AreaExibicao]:
-    """Detecta monitores no macOS usando AppKit via JavaScript for Automation."""
-    script = r"""
-ObjC.import("AppKit");
-const screens = $.NSScreen.screens;
-const main = $.NSScreen.mainScreen;
-const result = [];
-
-for (let i = 0; i < screens.count; i++) {
-  const screen = screens.objectAtIndex(i);
-  const frame = screen.frame;
-  const visible = screen.visibleFrame;
-  result.push({
-    index: i,
-    name: ObjC.unwrap(screen.localizedName),
-    main: screen.isEqual(main),
-    frame: {
-      x: frame.origin.x,
-      y: frame.origin.y,
-      width: frame.size.width,
-      height: frame.size.height
-    },
-    visible: {
-      x: visible.origin.x,
-      y: visible.origin.y,
-      width: visible.size.width,
-      height: visible.size.height
-    }
-  });
-}
-
-JSON.stringify(result);
-"""
-    try:
-        saida = subprocess.check_output(
-            ["osascript", "-l", "JavaScript", "-e", script],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-
-    try:
-        telas = json.loads(saida)
-    except json.JSONDecodeError:
-        return []
-
-    if not telas:
-        return []
-
-    tela_principal = next((tela for tela in telas if tela.get("main")), telas[0])
-    frame_principal = tela_principal["frame"]
-    topo_principal = float(frame_principal["y"]) + float(frame_principal["height"])
-    areas: list[AreaExibicao] = []
-
-    for tela in telas:
-        visivel = tela.get("visible") or tela.get("frame")
-        largura = int(round(float(visivel["width"])))
-        altura = int(round(float(visivel["height"])))
-        topo_visivel = float(visivel["y"]) + float(visivel["height"])
-
-        areas.append(
-            AreaExibicao(
-                nome=str(tela.get("name") or f"Monitor {len(areas) + 1}"),
-                x=int(round(float(visivel["x"]))),
-                y=int(round(topo_principal - topo_visivel)),
-                largura=largura,
-                altura=altura,
-                principal=bool(tela.get("main")),
-            )
-        )
-
-    return areas
-
-
-def detectar_areas_exibicao_windows() -> list[AreaExibicao]:
-    """Detecta monitores no Windows usando a API nativa de telas."""
-    if os.name != "nt":
-        return []
-
-    import ctypes
-    from ctypes import wintypes
-
-    class RECT(ctypes.Structure):
-        _fields_ = [
-            ("left", wintypes.LONG),
-            ("top", wintypes.LONG),
-            ("right", wintypes.LONG),
-            ("bottom", wintypes.LONG),
-        ]
-
-    class MONITORINFO(ctypes.Structure):
-        _fields_ = [
-            ("cbSize", wintypes.DWORD),
-            ("rcMonitor", RECT),
-            ("rcWork", RECT),
-            ("dwFlags", wintypes.DWORD),
-        ]
-
-    user32 = ctypes.windll.user32
-    areas: list[AreaExibicao] = []
-
-    def callback(hmonitor, _, __, ___):
-        info = MONITORINFO()
-        info.cbSize = ctypes.sizeof(MONITORINFO)
-        if not user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
-            return True
-
-        work = info.rcWork
-        largura = int(work.right - work.left)
-        altura = int(work.bottom - work.top)
-        principal = bool(info.dwFlags & 1)
-
-        areas.append(
-            AreaExibicao(
-                nome=f"Monitor {len(areas) + 1}",
-                x=int(work.left),
-                y=int(work.top),
-                largura=largura,
-                altura=altura,
-                principal=principal,
-            )
-        )
-        return True
-
-    monitor_enum_proc = ctypes.WINFUNCTYPE(
-        wintypes.BOOL,
-        wintypes.HANDLE,
-        wintypes.HDC,
-        ctypes.POINTER(RECT),
-        wintypes.LPARAM,
-    )(callback)
-
-    user32.EnumDisplayMonitors(None, None, monitor_enum_proc, 0)
-    return areas
-
-
-def detectar_areas_exibicao() -> list[AreaExibicao]:
-    if sys.platform == "darwin":
-        return detectar_areas_exibicao_macos()
-    if os.name == "nt":
-        return detectar_areas_exibicao_windows()
-
-    return [AreaExibicao(nome="Monitor principal", x=0, y=0, largura=1920, altura=1080, principal=True)]
-
-
-def selecionar_area_exibicao(alvo: str) -> AreaExibicao:
-    areas = detectar_areas_exibicao()
-    if not areas:
-        print("  Aviso: não foi possível detectar monitores; usando área padrão 1920x1080.")
-        return AreaExibicao(nome="Área padrão", x=0, y=0, largura=1920, altura=1080, principal=True)
-
-    alvo_normalizado = alvo.strip().lower()
-    if alvo_normalizado in {"principal", "primary", "main"}:
-        return next((area for area in areas if area.principal), areas[0])
-
-    if alvo_normalizado in {"secundario", "secondary", "estendido", "extended", "externo"}:
-        secundaria = next((area for area in areas if not area.principal), None)
-        if secundaria:
-            return secundaria
-        print("  Aviso: monitor secundário não encontrado; se a tela estiver espelhada, o macOS mostra apenas uma área.")
-        return areas[0]
-
-    if alvo_normalizado.isdigit():
-        indice = int(alvo_normalizado) - 1
-        if 0 <= indice < len(areas):
-            return areas[indice]
-        print(f"  Aviso: monitor {alvo} não encontrado; usando monitor secundário quando disponível.")
-        secundaria = next((area for area in areas if not area.principal), None)
-        return secundaria or areas[0]
-
-    print(f"  Aviso: monitor '{alvo}' inválido; usando monitor secundário quando disponível.")
-    secundaria = next((area for area in areas if not area.principal), None)
-    return secundaria or areas[0]
-
-
-def calcular_janelas(area: AreaExibicao, quantidade: int = 6, colunas: int = 3, linhas: int = 2) -> list[JanelaNavegador]:
-    largura_base = area.largura // colunas
-    altura_base = area.altura // linhas
-    janelas: list[JanelaNavegador] = []
-
-    for indice in range(quantidade):
-        coluna = indice % colunas
-        linha = indice // colunas
-        largura = largura_base if coluna < colunas - 1 else area.largura - (largura_base * (colunas - 1))
-        altura = altura_base if linha < linhas - 1 else area.altura - (altura_base * (linhas - 1))
-
-        janelas.append(
-            JanelaNavegador(
-                x=area.x + (coluna * largura_base),
-                y=area.y + (linha * altura_base),
-                largura=largura,
-                altura=altura,
-            )
-        )
-
-    return janelas
-
-
-def adicionar_argumentos_janela(opcoes, janela: JanelaNavegador | None) -> None:
-    if janela is None:
-        return
-    opcoes.add_argument(f"--window-position={janela.x},{janela.y}")
-    opcoes.add_argument(f"--window-size={janela.largura},{janela.altura}")
-
-
-def adicionar_argumentos_headless(opcoes, headless: bool) -> None:
-    if not headless:
-        return
-    opcoes.add_argument("--headless=new")
-    opcoes.add_argument("--disable-gpu")
-
-
-def aplicar_retangulo_janela(navegador: webdriver.Chrome, janela: JanelaNavegador | None) -> None:
-    if janela is None:
-        return
-
-    try:
-        navegador.set_window_rect(janela.x, janela.y, janela.largura, janela.altura)
-    except WebDriverException:
-        try:
-            navegador.set_window_position(janela.x, janela.y)
-            navegador.set_window_size(janela.largura, janela.altura)
-        except WebDriverException:
-            pass
-
-
-def criar_navegador_chrome_macos_devtools(
-    janela: JanelaNavegador | None = None,
-    headless: bool = False,
-) -> webdriver.Chrome:
-    """Abre o Chrome como processo normal e conecta o Selenium via DevTools."""
-    chrome_mac = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-    if not chrome_mac.exists():
-        raise FileNotFoundError(str(chrome_mac))
-
-    porta = porta_livre_local()
-    perfil = tempfile.mkdtemp(prefix="script-basico-chrome-")
-    argumentos_janela = []
-    if janela is not None:
-        argumentos_janela = [
-            f"--window-position={janela.x},{janela.y}",
-            f"--window-size={janela.largura},{janela.altura}",
-        ]
-    argumentos_headless = []
-    if headless:
-        argumentos_headless = ["--headless=new", "--disable-gpu"]
-
-    processo = subprocess.Popen(
-        [
-            str(chrome_mac),
-            f"--remote-debugging-port={porta}",
-            f"--user-data-dir={perfil}",
-            "--no-first-run",
-            "--no-default-browser-check",
-            *argumentos_headless,
-            *argumentos_janela,
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-    try:
-        limite = time.monotonic() + 20
-        while time.monotonic() < limite:
-            opcoes = SeleniumChromeOptions()
-            opcoes.add_experimental_option("debuggerAddress", f"127.0.0.1:{porta}")
-            try:
-                navegador = webdriver.Chrome(options=opcoes)
-                navegador._chrome_process = processo
-                navegador._chrome_profile = perfil
-                aplicar_retangulo_janela(navegador, janela)
-                return navegador
-            except WebDriverException:
-                time.sleep(0.5)
-        raise TimeoutError("Chrome DevTools não ficou pronto em 20s.")
-    except Exception:
-        processo.terminate()
-        try:
-            processo.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            processo.kill()
-        shutil.rmtree(perfil, ignore_errors=True)
-        raise
-
-
-def criar_navegador_chrome(
-    janela: JanelaNavegador | None = None,
-    headless: bool = False,
-) -> webdriver.Chrome:
-    """Cria o Chrome pela estratégia compatível com o sistema operacional."""
-    versao_chrome = detectar_chrome_major()
-
-    if sys.platform == "darwin" and os.environ.get("USAR_UNDETECTED_CHROMEDRIVER") != "1":
-        return criar_navegador_chrome_macos_devtools(janela, headless=headless)
-
-    if sys.platform != "darwin" or os.environ.get("USAR_UNDETECTED_CHROMEDRIVER") == "1":
-        opcoes_uc = uc.ChromeOptions()
-        opcoes_uc.add_argument("--no-sandbox")
-        opcoes_uc.add_argument("--disable-infobars")
-        adicionar_argumentos_headless(opcoes_uc, headless)
-        adicionar_argumentos_janela(opcoes_uc, janela)
-
-        try:
-            if versao_chrome:
-                navegador = uc.Chrome(options=opcoes_uc, version_main=versao_chrome)
-            else:
-                navegador = uc.Chrome(options=opcoes_uc)
-            aplicar_retangulo_janela(navegador, janela)
-            return navegador
-        except WebDriverException as erro:
-            print(f"  Aviso: undetected-chromedriver falhou ({erro.__class__.__name__}); usando Selenium Chrome.")
-
-    opcoes_selenium = SeleniumChromeOptions()
-    opcoes_selenium.add_argument("--no-sandbox")
-    opcoes_selenium.add_argument("--disable-infobars")
-    opcoes_selenium.add_argument("--disable-blink-features=AutomationControlled")
-    adicionar_argumentos_headless(opcoes_selenium, headless)
-    adicionar_argumentos_janela(opcoes_selenium, janela)
-    opcoes_selenium.add_experimental_option("excludeSwitches", ["enable-automation"])
-    opcoes_selenium.add_experimental_option("useAutomationExtension", False)
-
-    navegador = webdriver.Chrome(options=opcoes_selenium)
-    aplicar_retangulo_janela(navegador, janela)
-    try:
-        navegador.execute_cdp_cmd(
-            "Page.addScriptToEvaluateOnNewDocument",
-            {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"},
-        )
-    except WebDriverException:
-        pass
-    return navegador
-
-
 # Modelo de dados: cada instância vira uma linha na planilha
 
 @dataclass
@@ -728,49 +104,6 @@ class Ementa:
     assuntos: str         # palavras-chave ou tema
     link: str
     extraido_em: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-
-
-# Funções auxiliares
-
-def limpar_texto(texto: str) -> str:
-    """Remove nomes de ícones e normaliza espaços repetidos."""
-    texto = LIXO_ICONES.sub("", texto)
-    return re.sub(r"\s{2,}", " ", texto).strip()
-
-
-def extrair(padrao, texto) -> str:
-    """Busca um padrão regex no texto e retorna o primeiro grupo encontrado."""
-    match = re.search(padrao, texto, re.IGNORECASE)
-    if match:
-        return match.group(1).strip().rstrip(".")
-    return ""
-
-
-def primeira_data(texto: str) -> str:
-    """Retorna a primeira data no formato dd/mm/aaaa encontrada no texto."""
-    match = DATA_BR.search(texto)
-    return match.group(0) if match else ""
-
-
-def pagina_indica_captcha(navegador: webdriver.Chrome) -> bool:
-    try:
-        amostra = f"{navegador.title}\n{navegador.page_source[:20000]}".lower()
-    except WebDriverException:
-        return False
-
-    termos = (
-        "captcha",
-        "recaptcha",
-        "hcaptcha",
-        "cloudflare",
-        "challenge",
-        "nao sou um robo",
-        "não sou um robô",
-        "verifique que voce",
-        "verifique que você",
-        "checking your browser",
-    )
-    return any(termo in amostra for termo in termos)
 
 
 # Classe principal
@@ -795,6 +128,96 @@ class Demo:
         self.resultados: list[Ementa] = []
         self.lock = threading.Lock()
         self.navegadores: list[webdriver.Chrome] = []
+
+    # Orquestração da demo
+
+    def executar(self):
+        print("=" * 60)
+        print(f'  DEMO: Extração Jurídica — "{self.termo}"')
+        print("  Fontes: STF · STJ · TJSP · TJDFT · LexML · JusBrasil")
+        if self.headless:
+            print("  Modo: headless nas fontes compatíveis")
+            print("  STJ e JusBrasil permanecem visíveis para preservar captcha/desafios anti-bot.")
+        print("=" * 60)
+
+        self.pausar("Abrir os 6 navegadores?")
+
+        area = selecionar_area_exibicao(self.monitor)
+        print(
+            f"  Monitor alvo: {area.nome} "
+            f"({area.largura}x{area.altura} em x={area.x}, y={area.y})"
+        )
+
+        # Grade 3x2 ocupando a área disponível do monitor alvo.
+        janelas_calculadas = calcular_janelas(area)
+        fontes_base = [
+            ("STF", self.extrair_stf),
+            ("STJ", self.extrair_stj),
+            ("TJSP", self.extrair_tjsp_eproc),
+            ("TJDFT", self.extrair_tjdft),
+            ("LexML", self.extrair_lexml),
+            ("JusBrasil", self.extrair_jusbrasil),
+        ]
+
+        navegadores = []
+        for i, ((nome, _), janela) in enumerate(zip(fontes_base, janelas_calculadas)):
+            headless_fonte = self.fonte_roda_headless(nome)
+            navegadores.append(self.abrir_navegador(janela, headless=headless_fonte))
+            print(f"  Navegador {i + 1}/6")
+            self.pausa_operacional_curta(2)
+
+        fontes = [
+            (nome, funcao, navegador)
+            for (nome, funcao), navegador in zip(fontes_base, navegadores)
+        ]
+
+        if self.manual:
+            # Modo manual: uma fonte por vez, com Excel atualizado a cada etapa.
+            self.pausar("Iniciar buscas?")
+            for nome, funcao, navegador in fontes:
+                self.pausar(f"Buscar em {nome}?")
+                thread = self.iniciar_fonte(nome, funcao, navegador)
+                self.aguardar_fonte(nome, thread, navegador)
+                print(f"  Parcial: {len(self.resultados)} ementas")
+                if self.resultados:
+                    caminho = self.gerar_excel()
+                    print(f"  Excel atualizado: {caminho.name}")
+                    abrir_arquivo(caminho, area=area, aplicativo_planilha=self.planilha_app, tela_cheia=True)
+        else:
+            # Modo automático: todas as fontes rodam em paralelo.
+            print("\n  Buscando em paralelo...")
+            threads = []
+            for nome, funcao, navegador in fontes:
+                thread = self.iniciar_fonte(nome, funcao, navegador)
+                threads.append((nome, thread, navegador))
+                self.pausa_operacional_curta(0.5)
+            for nome, thread, navegador in threads:
+                self.aguardar_fonte(nome, thread, navegador)
+
+        # Resumo final da coleta.
+        print(f"\n{'=' * 60}")
+        print(f"  {len(self.resultados)} ementas de {len(set(r.fonte for r in self.resultados))} fontes")
+        for fonte in sorted(set(r.fonte for r in self.resultados)):
+            total = sum(1 for r in self.resultados if r.fonte == fonte)
+            print(f"    {fonte}: {total}")
+        print("=" * 60)
+
+        # Geração e abertura do Excel final.
+        self.pausar("Gerar Excel final?")
+        caminho = None
+        if self.resultados:
+            caminho = self.gerar_excel()
+            print(f"\n  Arquivo: {caminho}")
+            abrir_arquivo(caminho, area=area, aplicativo_planilha=self.planilha_app, tela_cheia=True)
+
+        # Encerramento dos navegadores.
+        self.pausar("Fechar navegadores?")
+        if not self.manual:
+            self.pausa_operacional_curta(5)
+        for navegador in self.navegadores:
+            self.encerrar_navegador(navegador)
+        print("\n  Demo finalizada.")
+        return caminho
 
     # Gerenciamento de navegadores
 
@@ -1572,95 +995,674 @@ class Demo:
         planilha.save(caminho)
         return caminho
 
-    # Orquestração da demo
 
-    def executar(self):
-        print("=" * 60)
-        print(f'  DEMO: Extração Jurídica — "{self.termo}"')
-        print("  Fontes: STF · STJ · TJSP · TJDFT · LexML · JusBrasil")
-        if self.headless:
-            print("  Modo: headless nas fontes compatíveis")
-            print("  STJ e JusBrasil permanecem visíveis para preservar captcha/desafios anti-bot.")
-        print("=" * 60)
+# Funções auxiliares de ambiente, navegador e arquivos
 
-        self.pausar("Abrir os 6 navegadores?")
+def detectar_chrome_major() -> int | None:
+    """Detecta a versão principal do Chrome instalada no computador."""
+    valor_env = os.environ.get("CHROME_VERSION_MAIN")
+    if valor_env and valor_env.isdigit():
+        return int(valor_env)
 
-        area = selecionar_area_exibicao(self.monitor)
+    sistema = platform.system().lower()
+
+    if sistema == "windows":
+        try:
+            import winreg
+
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(hive, r"Software\Google\Chrome\BLBeacon") as chave:
+                        versao, _ = winreg.QueryValueEx(chave, "version")
+                except OSError:
+                    continue
+
+                match = re.search(r"(\d+)\.", str(versao))
+                if match:
+                    return int(match.group(1))
+        except ImportError:
+            pass
+
+    candidatos: list[Path | str] = []
+    if sistema == "darwin":
+        candidatos.extend(
+            [
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ]
+        )
+    elif sistema == "windows":
+        candidatos.extend(
+            [
+                Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
+                Path(os.environ.get("PROGRAMFILES(X86)", ""))
+                / "Google/Chrome/Application/chrome.exe",
+                Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+            ]
+        )
+    else:
+        candidatos.extend(["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"])
+
+    for candidato in candidatos:
+        if isinstance(candidato, Path) and not candidato.exists():
+            continue
+        try:
+            saida = subprocess.check_output(
+                [str(candidato), "--version"],
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+        match = re.search(r"(\d+)\.", saida)
+        if match:
+            return int(match.group(1))
+
+    return None
+
+
+def criar_chrome_options() -> uc.ChromeOptions:
+    """Cria opcoes de Chrome mais portaveis para Windows/macOS."""
+    opcoes = uc.ChromeOptions()
+    opcoes.add_argument("--no-sandbox")
+    opcoes.add_argument("--disable-infobars")
+    opcoes.add_argument("--disable-dev-shm-usage")
+    if platform.system().lower() == "darwin":
+        chrome_mac = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        if chrome_mac.exists():
+            opcoes.binary_location = str(chrome_mac)
+    return opcoes
+
+
+def abrir_chrome(opcoes: uc.ChromeOptions) -> uc.Chrome:
+    """Abre Chrome usando o driver compativel com a versao local do navegador."""
+    versao_chrome = detectar_chrome_major()
+    if versao_chrome:
+        return uc.Chrome(options=opcoes, version_main=versao_chrome)
+    return uc.Chrome(options=opcoes)
+
+
+def _legacy_detectar_chrome_major_windows() -> int | None:
+    """Mantido apenas como referencia historica; nao usado."""
+    try:
+        import winreg
+
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, r"Software\Google\Chrome\BLBeacon") as chave:
+                    versao, _ = winreg.QueryValueEx(chave, "version")
+            except OSError:
+                continue
+
+            match = re.search(r"(\d+)\.", str(versao))
+            if match:
+                return int(match.group(1))
+    except ImportError:
+        pass
+
+    candidatos = [
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        Path("/usr/bin/google-chrome"),
+        Path("/usr/local/bin/google-chrome"),
+        Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+    ]
+
+    for caminho in candidatos:
+        if not caminho.exists():
+            continue
+        try:
+            saida = subprocess.check_output(
+                [str(caminho), "--version"],
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+        match = re.search(r"(\d+)\.", saida)
+        if match:
+            return int(match.group(1))
+
+    return None
+
+
+def literal_applescript(texto: str) -> str:
+    texto_escapado = texto.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{texto_escapado}"'
+
+
+def aplicativo_macos_existe(nome: str) -> bool:
+    return subprocess.run(
+        ["osascript", "-e", f"id of application {literal_applescript(nome)}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+
+
+def escolher_aplicativo_planilha_macos(preferencia: str) -> str | None:
+    preferencia = preferencia.strip()
+    if preferencia and preferencia.lower() not in {"auto", "padrao", "default"}:
+        return preferencia
+
+    for aplicativo in APLICATIVOS_PLANILHA_MACOS:
+        if aplicativo_macos_existe(aplicativo):
+            return aplicativo
+
+    return None
+
+
+def posicionar_aplicativo_macos(aplicativo: str, area: AreaExibicao) -> None:
+    script = f"""
+tell application {literal_applescript(aplicativo)} to activate
+delay 0.5
+tell application "System Events"
+    repeat 20 times
+        if exists process {literal_applescript(aplicativo)} then
+            tell process {literal_applescript(aplicativo)}
+                set frontmost to true
+                if (count of windows) > 0 then
+                    set position of front window to {{{area.x}, {area.y}}}
+                    set size of front window to {{{area.largura}, {area.altura}}}
+                    return "ok"
+                end if
+            end tell
+        end if
+        delay 0.5
+    end repeat
+end tell
+return "timeout"
+"""
+    resultado = subprocess.run(
+        ["osascript", "-e", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    if resultado.returncode != 0:
+        print("  Aviso: não foi possível posicionar a planilha. Verifique a permissão de Acessibilidade do macOS.")
+
+
+def enumerar_janelas_windows() -> list[tuple[int, str]]:
+    """Lista janelas visíveis do Windows para localizar a planilha aberta."""
+    if os.name != "nt":
+        return []
+
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    janelas: list[tuple[int, str]] = []
+
+    def callback(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+
+        tamanho = user32.GetWindowTextLengthW(hwnd)
+        if tamanho == 0:
+            return True
+
+        buffer = ctypes.create_unicode_buffer(tamanho + 1)
+        user32.GetWindowTextW(hwnd, buffer, tamanho + 1)
+        titulo = buffer.value.strip()
+        if titulo:
+            janelas.append((int(hwnd), titulo))
+        return True
+
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(callback)
+    user32.EnumWindows(enum_proc, 0)
+    return janelas
+
+
+def posicionar_planilha_windows(caminho: Path, area: AreaExibicao) -> None:
+    """Move a janela da planilha para a área de tela escolhida no Windows."""
+    if os.name != "nt":
+        return
+
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    nome_arquivo = caminho.stem.lower()
+    termos = (nome_arquivo, "excel", "libreoffice", "calc")
+
+    for _ in range(20):
+        for hwnd, titulo in enumerar_janelas_windows():
+            titulo_normalizado = titulo.lower()
+            if not any(termo in titulo_normalizado for termo in termos):
+                continue
+
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.MoveWindow(hwnd, area.x, area.y, area.largura, area.altura, True)
+            return
+
+        time.sleep(0.5)
+
+    print("  Aviso: planilha aberta, mas não foi possível posicionar a janela no Windows.")
+
+
+def abrir_arquivo(
+    caminho: Path,
+    area: AreaExibicao | None = None,
+    aplicativo_planilha: str = "auto",
+    tela_cheia: bool = False,
+) -> None:
+    """Abre a planilha gerada em um aplicativo externo, quando possível."""
+    if sys.platform == "darwin":
+        aplicativo = escolher_aplicativo_planilha_macos(aplicativo_planilha)
+        if aplicativo:
+            resultado = subprocess.run(["open", "-a", aplicativo, str(caminho)], check=False)
+            if resultado.returncode != 0:
+                print(
+                    f"  Aviso: não foi possível abrir com {aplicativo}. "
+                    "A planilha não foi aberta pelo aplicativo padrão para evitar preview interno."
+                )
+                return
+            if area is not None and tela_cheia:
+                posicionar_aplicativo_macos(aplicativo, area)
+            return
+
         print(
-            f"  Monitor alvo: {area.nome} "
-            f"({area.largura}x{area.altura} em x={area.x}, y={area.y})"
+            "  Aviso: nenhum aplicativo de planilha foi localizado. "
+            "Instale Numbers/Excel/LibreOffice ou use --planilha-app com o nome do aplicativo. "
+            "A planilha não foi aberta pelo aplicativo padrão para evitar preview interno."
+        )
+    elif os.name == "nt":
+        os.startfile(str(caminho))
+        if area is not None and tela_cheia:
+            posicionar_planilha_windows(caminho, area)
+    else:
+        subprocess.run(["xdg-open", str(caminho)], check=False)
+
+
+def porta_livre_local() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def detectar_areas_exibicao_macos() -> list[AreaExibicao]:
+    """Detecta monitores no macOS usando AppKit via JavaScript for Automation."""
+    script = r"""
+ObjC.import("AppKit");
+const screens = $.NSScreen.screens;
+const main = $.NSScreen.mainScreen;
+const result = [];
+
+for (let i = 0; i < screens.count; i++) {
+  const screen = screens.objectAtIndex(i);
+  const frame = screen.frame;
+  const visible = screen.visibleFrame;
+  result.push({
+    index: i,
+    name: ObjC.unwrap(screen.localizedName),
+    main: screen.isEqual(main),
+    frame: {
+      x: frame.origin.x,
+      y: frame.origin.y,
+      width: frame.size.width,
+      height: frame.size.height
+    },
+    visible: {
+      x: visible.origin.x,
+      y: visible.origin.y,
+      width: visible.size.width,
+      height: visible.size.height
+    }
+  });
+}
+
+JSON.stringify(result);
+"""
+    try:
+        saida = subprocess.check_output(
+            ["osascript", "-l", "JavaScript", "-e", script],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    try:
+        telas = json.loads(saida)
+    except json.JSONDecodeError:
+        return []
+
+    if not telas:
+        return []
+
+    tela_principal = next((tela for tela in telas if tela.get("main")), telas[0])
+    frame_principal = tela_principal["frame"]
+    topo_principal = float(frame_principal["y"]) + float(frame_principal["height"])
+    areas: list[AreaExibicao] = []
+
+    for tela in telas:
+        visivel = tela.get("visible") or tela.get("frame")
+        largura = int(round(float(visivel["width"])))
+        altura = int(round(float(visivel["height"])))
+        topo_visivel = float(visivel["y"]) + float(visivel["height"])
+
+        areas.append(
+            AreaExibicao(
+                nome=str(tela.get("name") or f"Monitor {len(areas) + 1}"),
+                x=int(round(float(visivel["x"]))),
+                y=int(round(topo_principal - topo_visivel)),
+                largura=largura,
+                altura=altura,
+                principal=bool(tela.get("main")),
+            )
         )
 
-        # Grade 3x2 ocupando a área disponível do monitor alvo.
-        janelas_calculadas = calcular_janelas(area)
-        fontes_base = [
-            ("STF", self.extrair_stf),
-            ("STJ", self.extrair_stj),
-            ("TJSP", self.extrair_tjsp_eproc),
-            ("TJDFT", self.extrair_tjdft),
-            ("LexML", self.extrair_lexml),
-            ("JusBrasil", self.extrair_jusbrasil),
+    return areas
+
+
+def detectar_areas_exibicao_windows() -> list[AreaExibicao]:
+    """Detecta monitores no Windows usando a API nativa de telas."""
+    if os.name != "nt":
+        return []
+
+    import ctypes
+    from ctypes import wintypes
+
+    class RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", wintypes.LONG),
+            ("top", wintypes.LONG),
+            ("right", wintypes.LONG),
+            ("bottom", wintypes.LONG),
         ]
 
-        navegadores = []
-        for i, ((nome, _), janela) in enumerate(zip(fontes_base, janelas_calculadas)):
-            headless_fonte = self.fonte_roda_headless(nome)
-            navegadores.append(self.abrir_navegador(janela, headless=headless_fonte))
-            print(f"  Navegador {i + 1}/6")
-            self.pausa_operacional_curta(2)
-
-        fontes = [
-            (nome, funcao, navegador)
-            for (nome, funcao), navegador in zip(fontes_base, navegadores)
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", RECT),
+            ("rcWork", RECT),
+            ("dwFlags", wintypes.DWORD),
         ]
 
-        if self.manual:
-            # Modo manual: uma fonte por vez, com Excel atualizado a cada etapa.
-            self.pausar("Iniciar buscas?")
-            for nome, funcao, navegador in fontes:
-                self.pausar(f"Buscar em {nome}?")
-                thread = self.iniciar_fonte(nome, funcao, navegador)
-                self.aguardar_fonte(nome, thread, navegador)
-                print(f"  Parcial: {len(self.resultados)} ementas")
-                if self.resultados:
-                    caminho = self.gerar_excel()
-                    print(f"  Excel atualizado: {caminho.name}")
-                    abrir_arquivo(caminho, area=area, aplicativo_planilha=self.planilha_app, tela_cheia=True)
-        else:
-            # Modo automático: todas as fontes rodam em paralelo.
-            print("\n  Buscando em paralelo...")
-            threads = []
-            for nome, funcao, navegador in fontes:
-                thread = self.iniciar_fonte(nome, funcao, navegador)
-                threads.append((nome, thread, navegador))
-                self.pausa_operacional_curta(0.5)
-            for nome, thread, navegador in threads:
-                self.aguardar_fonte(nome, thread, navegador)
+    user32 = ctypes.windll.user32
+    areas: list[AreaExibicao] = []
 
-        # Resumo final da coleta.
-        print(f"\n{'=' * 60}")
-        print(f"  {len(self.resultados)} ementas de {len(set(r.fonte for r in self.resultados))} fontes")
-        for fonte in sorted(set(r.fonte for r in self.resultados)):
-            total = sum(1 for r in self.resultados if r.fonte == fonte)
-            print(f"    {fonte}: {total}")
-        print("=" * 60)
+    def callback(hmonitor, _, __, ___):
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
+            return True
 
-        # Geração e abertura do Excel final.
-        self.pausar("Gerar Excel final?")
-        caminho = None
-        if self.resultados:
-            caminho = self.gerar_excel()
-            print(f"\n  Arquivo: {caminho}")
-            abrir_arquivo(caminho, area=area, aplicativo_planilha=self.planilha_app, tela_cheia=True)
+        work = info.rcWork
+        largura = int(work.right - work.left)
+        altura = int(work.bottom - work.top)
+        principal = bool(info.dwFlags & 1)
 
-        # Encerramento dos navegadores.
-        self.pausar("Fechar navegadores?")
-        if not self.manual:
-            self.pausa_operacional_curta(5)
-        for navegador in self.navegadores:
-            self.encerrar_navegador(navegador)
-        print("\n  Demo finalizada.")
-        return caminho
+        areas.append(
+            AreaExibicao(
+                nome=f"Monitor {len(areas) + 1}",
+                x=int(work.left),
+                y=int(work.top),
+                largura=largura,
+                altura=altura,
+                principal=principal,
+            )
+        )
+        return True
+
+    monitor_enum_proc = ctypes.WINFUNCTYPE(
+        wintypes.BOOL,
+        wintypes.HANDLE,
+        wintypes.HDC,
+        ctypes.POINTER(RECT),
+        wintypes.LPARAM,
+    )(callback)
+
+    user32.EnumDisplayMonitors(None, None, monitor_enum_proc, 0)
+    return areas
+
+
+def detectar_areas_exibicao() -> list[AreaExibicao]:
+    if sys.platform == "darwin":
+        return detectar_areas_exibicao_macos()
+    if os.name == "nt":
+        return detectar_areas_exibicao_windows()
+
+    return [AreaExibicao(nome="Monitor principal", x=0, y=0, largura=1920, altura=1080, principal=True)]
+
+
+def selecionar_area_exibicao(alvo: str) -> AreaExibicao:
+    areas = detectar_areas_exibicao()
+    if not areas:
+        print("  Aviso: não foi possível detectar monitores; usando área padrão 1920x1080.")
+        return AreaExibicao(nome="Área padrão", x=0, y=0, largura=1920, altura=1080, principal=True)
+
+    alvo_normalizado = alvo.strip().lower()
+    if alvo_normalizado in {"principal", "primary", "main"}:
+        return next((area for area in areas if area.principal), areas[0])
+
+    if alvo_normalizado in {"secundario", "secondary", "estendido", "extended", "externo"}:
+        secundaria = next((area for area in areas if not area.principal), None)
+        if secundaria:
+            return secundaria
+        print("  Aviso: monitor secundário não encontrado; se a tela estiver espelhada, o macOS mostra apenas uma área.")
+        return areas[0]
+
+    if alvo_normalizado.isdigit():
+        indice = int(alvo_normalizado) - 1
+        if 0 <= indice < len(areas):
+            return areas[indice]
+        print(f"  Aviso: monitor {alvo} não encontrado; usando monitor secundário quando disponível.")
+        secundaria = next((area for area in areas if not area.principal), None)
+        return secundaria or areas[0]
+
+    print(f"  Aviso: monitor '{alvo}' inválido; usando monitor secundário quando disponível.")
+    secundaria = next((area for area in areas if not area.principal), None)
+    return secundaria or areas[0]
+
+
+def calcular_janelas(area: AreaExibicao, quantidade: int = 6, colunas: int = 3, linhas: int = 2) -> list[JanelaNavegador]:
+    largura_base = area.largura // colunas
+    altura_base = area.altura // linhas
+    janelas: list[JanelaNavegador] = []
+
+    for indice in range(quantidade):
+        coluna = indice % colunas
+        linha = indice // colunas
+        largura = largura_base if coluna < colunas - 1 else area.largura - (largura_base * (colunas - 1))
+        altura = altura_base if linha < linhas - 1 else area.altura - (altura_base * (linhas - 1))
+
+        janelas.append(
+            JanelaNavegador(
+                x=area.x + (coluna * largura_base),
+                y=area.y + (linha * altura_base),
+                largura=largura,
+                altura=altura,
+            )
+        )
+
+    return janelas
+
+
+def adicionar_argumentos_janela(opcoes, janela: JanelaNavegador | None) -> None:
+    if janela is None:
+        return
+    opcoes.add_argument(f"--window-position={janela.x},{janela.y}")
+    opcoes.add_argument(f"--window-size={janela.largura},{janela.altura}")
+
+
+def adicionar_argumentos_headless(opcoes, headless: bool) -> None:
+    if not headless:
+        return
+    opcoes.add_argument("--headless=new")
+    opcoes.add_argument("--disable-gpu")
+
+
+def aplicar_retangulo_janela(navegador: webdriver.Chrome, janela: JanelaNavegador | None) -> None:
+    if janela is None:
+        return
+
+    try:
+        navegador.set_window_rect(janela.x, janela.y, janela.largura, janela.altura)
+    except WebDriverException:
+        try:
+            navegador.set_window_position(janela.x, janela.y)
+            navegador.set_window_size(janela.largura, janela.altura)
+        except WebDriverException:
+            pass
+
+
+def criar_navegador_chrome_macos_devtools(
+    janela: JanelaNavegador | None = None,
+    headless: bool = False,
+) -> webdriver.Chrome:
+    """Abre o Chrome como processo normal e conecta o Selenium via DevTools."""
+    chrome_mac = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if not chrome_mac.exists():
+        raise FileNotFoundError(str(chrome_mac))
+
+    porta = porta_livre_local()
+    perfil = tempfile.mkdtemp(prefix="script-basico-chrome-")
+    argumentos_janela = []
+    if janela is not None:
+        argumentos_janela = [
+            f"--window-position={janela.x},{janela.y}",
+            f"--window-size={janela.largura},{janela.altura}",
+        ]
+    argumentos_headless = []
+    if headless:
+        argumentos_headless = ["--headless=new", "--disable-gpu"]
+
+    processo = subprocess.Popen(
+        [
+            str(chrome_mac),
+            f"--remote-debugging-port={porta}",
+            f"--user-data-dir={perfil}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            *argumentos_headless,
+            *argumentos_janela,
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        limite = time.monotonic() + 20
+        while time.monotonic() < limite:
+            opcoes = SeleniumChromeOptions()
+            opcoes.add_experimental_option("debuggerAddress", f"127.0.0.1:{porta}")
+            try:
+                navegador = webdriver.Chrome(options=opcoes)
+                navegador._chrome_process = processo
+                navegador._chrome_profile = perfil
+                aplicar_retangulo_janela(navegador, janela)
+                return navegador
+            except WebDriverException:
+                time.sleep(0.5)
+        raise TimeoutError("Chrome DevTools não ficou pronto em 20s.")
+    except Exception:
+        processo.terminate()
+        try:
+            processo.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            processo.kill()
+        shutil.rmtree(perfil, ignore_errors=True)
+        raise
+
+
+def criar_navegador_chrome(
+    janela: JanelaNavegador | None = None,
+    headless: bool = False,
+) -> webdriver.Chrome:
+    """Cria o Chrome pela estratégia compatível com o sistema operacional."""
+    versao_chrome = detectar_chrome_major()
+
+    if sys.platform == "darwin" and os.environ.get("USAR_UNDETECTED_CHROMEDRIVER") != "1":
+        return criar_navegador_chrome_macos_devtools(janela, headless=headless)
+
+    if sys.platform != "darwin" or os.environ.get("USAR_UNDETECTED_CHROMEDRIVER") == "1":
+        opcoes_uc = uc.ChromeOptions()
+        opcoes_uc.add_argument("--no-sandbox")
+        opcoes_uc.add_argument("--disable-infobars")
+        adicionar_argumentos_headless(opcoes_uc, headless)
+        adicionar_argumentos_janela(opcoes_uc, janela)
+
+        try:
+            if versao_chrome:
+                navegador = uc.Chrome(options=opcoes_uc, version_main=versao_chrome)
+            else:
+                navegador = uc.Chrome(options=opcoes_uc)
+            aplicar_retangulo_janela(navegador, janela)
+            return navegador
+        except WebDriverException as erro:
+            print(f"  Aviso: undetected-chromedriver falhou ({erro.__class__.__name__}); usando Selenium Chrome.")
+
+    opcoes_selenium = SeleniumChromeOptions()
+    opcoes_selenium.add_argument("--no-sandbox")
+    opcoes_selenium.add_argument("--disable-infobars")
+    opcoes_selenium.add_argument("--disable-blink-features=AutomationControlled")
+    adicionar_argumentos_headless(opcoes_selenium, headless)
+    adicionar_argumentos_janela(opcoes_selenium, janela)
+    opcoes_selenium.add_experimental_option("excludeSwitches", ["enable-automation"])
+    opcoes_selenium.add_experimental_option("useAutomationExtension", False)
+
+    navegador = webdriver.Chrome(options=opcoes_selenium)
+    aplicar_retangulo_janela(navegador, janela)
+    try:
+        navegador.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"},
+        )
+    except WebDriverException:
+        pass
+    return navegador
+
+
+# Funções auxiliares de texto e captcha
+
+def limpar_texto(texto: str) -> str:
+    """Remove nomes de ícones e normaliza espaços repetidos."""
+    texto = LIXO_ICONES.sub("", texto)
+    return re.sub(r"\s{2,}", " ", texto).strip()
+
+
+def extrair(padrao, texto) -> str:
+    """Busca um padrão regex no texto e retorna o primeiro grupo encontrado."""
+    match = re.search(padrao, texto, re.IGNORECASE)
+    if match:
+        return match.group(1).strip().rstrip(".")
+    return ""
+
+
+def primeira_data(texto: str) -> str:
+    """Retorna a primeira data no formato dd/mm/aaaa encontrada no texto."""
+    match = DATA_BR.search(texto)
+    return match.group(0) if match else ""
+
+
+def pagina_indica_captcha(navegador: webdriver.Chrome) -> bool:
+    try:
+        amostra = f"{navegador.title}\n{navegador.page_source[:20000]}".lower()
+    except WebDriverException:
+        return False
+
+    termos = (
+        "captcha",
+        "recaptcha",
+        "hcaptcha",
+        "cloudflare",
+        "challenge",
+        "nao sou um robo",
+        "não sou um robô",
+        "verifique que voce",
+        "verifique que você",
+        "checking your browser",
+    )
+    return any(termo in amostra for termo in termos)
 
 
 # Ponto de entrada
